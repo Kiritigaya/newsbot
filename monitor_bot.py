@@ -1,50 +1,53 @@
-"""Telegram-бот мониторинга GitHub Actions.
+"""Telegram-бот-ассистент: фильтр входящих сообщений.
 
-Команды: /start /help /status /check /watch /interval /history /silence
+Люди пишут боту (попадают к боту, а не сразу в личку владельцу).
+Пока человек не одобрен, его сообщение уходит владельцу на согласование
+с кнопками «Впустить / Заблокировать». После одобрения сообщения такого
+человека пересылаются владельцу сразу, а ответ владельца (Reply на
+пересланное сообщение) уходит обратно через бота.
+
+Команды владельца:
+  /start /help /id /pending /approve /block /unblock
+  /users /blocked /clearpending /stats /on /off
+
+Токен: ASSISTANT_BOT_TOKEN (или старый MONITOR_BOT_TOKEN — совместимость).
+Владелец: CHAT_ID из окружения, иначе первый, кто напишет /start в личку.
+Состояние хранится в monitor_data/ (как и раньше, чтобы деплой не ломался).
 """
-import asyncio
 import html
 import json
 import logging
 import os
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
-import requests
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, filters)
 
-TOKEN = os.environ["MONITOR_BOT_TOKEN"]
-GH_PAT = os.environ.get("GH_PAT", "")
-REPO = os.environ.get("MONITOR_REPO", "Kiritigaya/newsbot")
-WORKFLOW = os.environ.get("MONITOR_WORKFLOW", "news.yml")
+TOKEN = os.environ.get("ASSISTANT_BOT_TOKEN") or os.environ["MONITOR_BOT_TOKEN"]
 DATA_DIR = Path(os.environ.get("DATA_DIR", "monitor_data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 OWNER_FILE = DATA_DIR / "owner.json"
+TRUSTED_FILE = DATA_DIR / "trusted.json"
+BLOCKED_FILE = DATA_DIR / "blocked.json"
+PENDING_FILE = DATA_DIR / "pending.json"
+LINKS_FILE = DATA_DIR / "links.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
-STATE_FILE = DATA_DIR / "state.json"
-CHECK_MIN = int(os.environ.get("MONITOR_CHECK_MIN", "15"))
-STALE_MIN = int(os.environ.get("MONITOR_STALE_MIN", "90"))
-API = f"https://api.github.com/repos/{REPO}/actions/workflows/{WORKFLOW}/runs"
+STATS_FILE = DATA_DIR / "stats.json"
+
+MAX_FORWARD = 10          # сколько накопленных сообщений переслать при одобрении
+PREVIEW_LEN = 500
+
+DEFAULT_SETTINGS = {"enabled": True}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("monitorbot")
-
-DEFAULT_SETTINGS = {"watch": True, "interval_min": CHECK_MIN, "silent": False}
-
-BOTS = {
-    name: os.environ.get(key, "")
-    for name, key in {
-        "новости+погода": "BOT_TOKEN",
-        "напоминания": "REMINDER_BOT_TOKEN",
-        "скидки": "DEALS_BOT_TOKEN",
-        "деньги": "EXPENSE_BOT_TOKEN",
-        "мониторинг": "MONITOR_BOT_TOKEN",
-    }.items()
-    if os.environ.get(key, "")
-}
+log = logging.getLogger("assistantbot")
 
 
+# ---------------- Состояние ----------------
 def load_json(path, default):
     if path.exists():
         try:
@@ -66,262 +69,522 @@ def settings() -> dict:
 
 
 def get_owner() -> int:
-    return int(load_json(OWNER_FILE, {}).get("owner", os.environ.get("CHAT_ID", "0") or 0))
-
-
-def is_owner(update) -> bool:
-    owner = get_owner()
-    return not owner or update.effective_chat.id == owner
-
-
-def fetch_runs(per_page: int = 5) -> list[dict] | None:
-    if not GH_PAT:
-        return None
+    env = int(os.environ.get("CHAT_ID", "0") or 0)
+    if env:
+        return env
     try:
-        r = requests.get(API, params={"per_page": per_page}, timeout=20,
-                         headers={"Authorization": f"token {GH_PAT}",
-                                  "User-Agent": "monitor-bot",
-                                  "Accept": "application/vnd.github+json"})
-        r.raise_for_status()
-        return r.json().get("workflow_runs", [])
+        return int(load_json(OWNER_FILE, {}).get("owner", 0) or 0)
+    except (ValueError, TypeError):
+        return 0
+
+
+def set_owner(chat_id: int) -> None:
+    save_json(OWNER_FILE, {"owner": chat_id})
+
+
+def is_owner(update: Update) -> bool:
+    owner = get_owner()
+    return bool(owner) and update.effective_chat.id == owner
+
+
+def load_dict(path) -> dict:
+    """Совместимость: раньше списки могли храниться как list."""
+    data = load_json(path, {})
+    if isinstance(data, list):
+        return {str(x.get("id", x)): x for x in data if isinstance(x, dict)}
+    return data if isinstance(data, dict) else {}
+
+
+def load_trusted() -> dict:
+    return load_dict(TRUSTED_FILE)
+
+
+def load_blocked() -> dict:
+    return load_dict(BLOCKED_FILE)
+
+
+def load_pending() -> dict:
+    return load_dict(PENDING_FILE)
+
+
+def load_links() -> dict:
+    return load_dict(LINKS_FILE)
+
+
+def save_trusted(d): save_json(TRUSTED_FILE, d)
+def save_blocked(d): save_json(BLOCKED_FILE, d)
+def save_pending(d): save_json(PENDING_FILE, d)
+def save_links(d):
+    items = list(d.items())[-5000:]
+    save_json(LINKS_FILE, dict(items))
+
+
+def bump_stat(key: str, value: int = 1) -> None:
+    stats = load_json(STATS_FILE, {})
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    d = stats.setdefault(day, {})
+    d[key] = d.get(key, 0) + value
+    if len(stats) > 60:
+        for old in sorted(stats)[:-60]:
+            stats.pop(old, None)
+    save_json(STATS_FILE, stats)
+
+
+# ---------------- Вспомогательное ----------------
+def person_info(user, include_id: bool = True) -> dict:
+    return {
+        "id": user.id,
+        "username": user.username or "",
+        "first_name": user.first_name or "",
+        "last_name": user.last_name or "",
+        "since": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def info_html(info: dict) -> str:
+    name = " ".join(x for x in (info.get("first_name"), info.get("last_name")) if x) or "Без имени"
+    out = html.escape(name)
+    if info.get("username"):
+        out += f" · @{html.escape(info['username'])}"
+    if info.get("id") is not None:
+        out += f" · <code>{info['id']}</code>"
+    return out
+
+
+def message_preview(msg) -> str:
+    if msg.text:
+        return msg.text or ""
+    if msg.caption:
+        return f"[медиа] {msg.caption}"
+    kind = (
+        ("photo", "[фото]"), ("video", "[видео]"), ("voice", "[голосовое]"),
+        ("video_note", "[видеосообщение]"), ("audio", "[аудио]"),
+        ("document", "[документ]"), ("sticker", "[стикер]"),
+        ("animation", "[гифка]"), ("location", "[геопозиция]"),
+        ("contact", "[контакт]"), ("poll", "[опрос]"),
+    )
+    for attr, label in kind:
+        if getattr(msg, attr, None):
+            return label
+    return "[сообщение]"
+
+
+def request_text(p: dict) -> str:
+    preview = html.escape((p.get("last_text") or "")[:PREVIEW_LEN])
+    created = (p.get("created") or "")[11:19]
+    return (
+        "🔒 <b>Запрос на доступ</b>\n\n"
+        f"👤 {info_html(p)}\n"
+        f"📨 Сообщений: {p.get('count', 1)}\n"
+        f"🕐 {created}\n\n"
+        f"📝 «{preview}»\n\n"
+        "Впустить — сообщения этого человека будут приходить сразу, "
+        "а ваши ответы через бота пойдут ему."
+    )
+
+
+def request_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Впустить", callback_data=f"ok|{token}"),
+        InlineKeyboardButton("❌ Заблокировать", callback_data=f"no|{token}"),
+    ]])
+
+
+def find_pending(arg: str):
+    pending = load_pending()
+    if arg in pending:
+        return arg, pending[arg]
+    for uid, p in pending.items():
+        if p.get("token") == arg or str(p.get("id")) == arg:
+            return uid, p
+    return None, None
+
+
+# ---------------- Пересылка ----------------
+async def forward_direct(update: Update, context: ContextTypes.DEFAULT_TYPE, user) -> None:
+    owner = get_owner()
+    try:
+        sent = await context.bot.forward_message(
+            chat_id=owner,
+            from_chat_id=update.effective_chat.id,
+            message_id=update.message.message_id,
+        )
+        links = load_links()
+        links[str(sent.message_id)] = user.id
+        save_links(links)
+        bump_stat("forwarded")
     except Exception as e:
-        log.error("GitHub API: %s", e)
-        return None
+        log.warning("Не удалось переслать сообщение: %s", e)
+        try:
+            await context.bot.send_message(
+                owner, f"⚠️ Не удалось переслать сообщение от {info_html(person_info(user))}: {e}",
+                parse_mode="HTML")
+        except Exception:
+            pass
 
 
-def run_line(run: dict) -> str:
-    conclusion = run.get("conclusion") or run.get("status", "…")
-    emoji = {"success": "✅", "failure": "❌", "cancelled": "⏹", "in_progress": "🔄"}.get(conclusion, "⚪")
-    created = (run.get("created_at") or "")[:19].replace("T", " ")
-    return f'{emoji} #{run["id"]} · {conclusion} · {created}'
+async def on_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Все личные сообщения: и от владельца, и от остальных."""
+    if update.effective_chat.type != "private":
+        return
+    msg = update.message
+    if msg is None:
+        return
+    user = update.effective_user
+    owner = get_owner()
+    if not owner or user.id == owner:
+        await on_owner_message(update, context)
+        return
+
+    uid = str(user.id)
+    blocked = load_blocked()
+    if uid in blocked:
+        return  # отклонённые пользователи игнорируются
+
+    if not settings()["enabled"]:
+        await forward_direct(update, context, user)
+        return
+
+    trusted = load_trusted()
+    if uid in trusted:
+        await forward_direct(update, context, user)
+        return
+
+    pending = load_pending()
+    preview = message_preview(msg)
+    if uid in pending:
+        p = pending[uid]
+        p.setdefault("messages", []).append(msg.message_id)
+        p["count"] = p.get("count", 1) + 1
+        p["last_text"] = preview
+        save_pending(pending)
+        try:
+            await context.bot.edit_message_text(
+                chat_id=owner, message_id=p["owner_msg_id"],
+                text=request_text(p), parse_mode="HTML",
+                reply_markup=request_keyboard(p["token"]))
+        except Exception as e:
+            log.debug("Не удалось обновить запрос: %s", e)
+        return
+
+    info = person_info(user)
+    token = secrets.token_hex(4)
+    p = {
+        **info,
+        "chat_id": update.effective_chat.id,
+        "messages": [msg.message_id],
+        "last_text": preview,
+        "count": 1,
+        "token": token,
+        "created": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        service = await context.bot.send_message(
+            owner, request_text(p), parse_mode="HTML", reply_markup=request_keyboard(token))
+        p["owner_msg_id"] = service.message_id
+    except Exception as e:
+        log.error("Не удалось уведомить владельца: %s", e)
+        await msg.reply_text("⚠️ Сейчас отправить сообщение владельцу не получилось. Попробуйте позже.")
+        return
+    pending[uid] = p
+    save_pending(pending)
+    bump_stat("requests")
+    await msg.reply_text(
+        "⏳ Ваше сообщение отправлено владельцу на одобрение. "
+        "Как только он вас впустит — мы сможем общаться через бота.")
 
 
-def run_url(run: dict) -> str:
-    return run.get("html_url", "")
+async def on_owner_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    reply = msg.reply_to_message
+    links = load_links()
+    key = str(reply.message_id) if reply else ""
+    if key not in links:
+        await msg.reply_text(
+            "Чтобы ответить человеку — сделайте Reply на его пересланное сообщение.\n"
+            "/pending — ожидающие · /users — доверенные · /help — команды.")
+        return
+    target = links[key]
+    try:
+        await msg.copy_to(chat_id=target)
+        bump_stat("replies")
+        await msg.reply_text("✅ Отправлено")
+    except Exception as e:
+        log.warning("Не удалось отправить ответ: %s", e)
+        await msg.reply_text(f"❌ Не удалось отправить: {e}")
 
 
-async def cmd_start(update, context):
-    save_json(OWNER_FILE, {"owner": update.effective_chat.id})
+async def decide(context: ContextTypes.DEFAULT_TYPE, uid: str, p: dict, approve: bool) -> str:
+    owner = get_owner()
+    trusted, blocked, pending = load_trusted(), load_blocked(), load_pending()
+    info = {k: p.get(k) for k in ("id", "username", "first_name", "last_name", "since")}
+
+    if approve:
+        trusted[uid] = info
+        blocked.pop(uid, None)
+        errors = 0
+        for mid in p.get("messages", [])[-MAX_FORWARD:]:
+            try:
+                sent = await context.bot.forward_message(owner, p["chat_id"], mid)
+                links = load_links()
+                links[str(sent.message_id)] = p["id"]
+                save_links(links)
+            except Exception as e:
+                errors += 1
+                log.warning("Не удалось переслать накопленное сообщение: %s", e)
+        save_trusted(trusted)
+        result = "✅ <b>Впущен</b>"
+        if errors:
+            result += f"\n⚠️ Не переслано сообщений: {errors}"
+        try:
+            await context.bot.send_message(
+                p["chat_id"],
+                "✅ Ваш доступ одобрен! Теперь ваши сообщения владелец получает сразу, "
+                "и он может ответить вам через бота.")
+        except Exception:
+            pass
+        bump_stat("approved")
+    else:
+        blocked[uid] = info
+        trusted.pop(uid, None)
+        save_trusted(trusted)
+        save_blocked(blocked)
+        result = "❌ <b>Заблокирован</b>"
+        try:
+            await context.bot.send_message(
+                p["chat_id"], "❌ Владелец отклонил ваш запрос. Дальнейшие сообщения доставлены не будут.")
+        except Exception:
+            pass
+        bump_stat("blocked")
+
+    pending.pop(uid, None)
+    save_pending(pending)
+    return result + "\n\n" + info_html(info)
+
+
+# ---------------- Команды ----------------
+def owner_only(func):
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not is_owner(update):
+            await on_user_message(update, context)
+            return
+        return await func(update, context)
+    wrapped.__name__ = func.__name__
+    return wrapped
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    if not get_owner() and update.effective_chat.type == "private":
+        set_owner(chat_id)  # первый пишет /start в личку = владелец (если нет CHAT_ID)
+    if is_owner(update):
+        await update.message.reply_text(
+            "🛡 <b>Бот-фильтр включён</b>\n\n"
+            "Незнакомцы пишут вам сюда: каждое новое сообщение приходит к вам "
+            "с кнопками «Впустить / Заблокировать».\n"
+            "Одобренные люди пишут напрямую — их сообщения пересылаются вам, "
+            "а ответить можно Reply на пересланное сообщение.\n\n"
+            "/help — все команды", parse_mode="HTML")
+    else:
+        await update.message.reply_text(
+            "Здравствуйте! Просто напишите сообщение — я передам его владельцу на одобрение.")
+
+
+@owner_only
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "🔍 GitHub-мониторинг готов.\n"
-        f"Слежу за `{html.escape(REPO)}` / `{html.escape(WORKFLOW)}`.\n\n"
-        "/status — состояние\n/check — последние запуски\n"
-        "/watch — пауза/возобновление\n/interval 15 — частота\n"
-        "/history — история тревог\n/help — все команды",
+        "🛡 <b>Бот-ассистент / фильтр входящих</b>\n\n"
+        "/pending — кто ждёт решения\n"
+        "/approve ID|токен — впустить\n"
+        "/block ID|токен — заблокировать\n"
+        "/unblock ID — снять блок\n"
+        "/users — доверенные · /blocked — заблокированные\n"
+        "/clearpending — сбросить все запросы\n"
+        "/stats — статистика\n"
+        "/on /off — выключить/включить фильтр\n"
+        "/id — ваш chat_id\n\n"
+        "Ответ: Reply на пересланное сообщение → уходит человеку.\n"
+        "Владелец задаётся через CHAT_ID или первым /start в личку.",
         parse_mode="HTML")
 
 
-async def cmd_help(update, context):
-    if not is_owner(update):
-        return
+@owner_only
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    me = await context.bot.get_me()
     await update.message.reply_text(
-        "📋 <b>Команды</b>\n\n"
-        "/status — настройки и последний запуск\n"
-        "/check — последние 5 запусков со ссылками\n"
-        "/watch — включить/выключить слежение\n"
-        "/interval 15 — интервал проверки в минутах\n"
-        "/silence — тихий режим\n"
-        "/history — последние тревоги\n"
-        "/ping — проверить все боты и задержку\n"
-        "/uptime — статистика доступности",
-        parse_mode="HTML")
+        f"🆔 Ваш chat_id: <code>{update.effective_chat.id}</code>\n"
+        f"Бот: @{html.escape(me.username or '')}", parse_mode="HTML")
 
 
-async def cmd_status(update, context):
-    if not is_owner(update):
-        return
-    s = settings()
-    state = load_json(STATE_FILE, {})
-    runs = await asyncio.to_thread(fetch_runs, 1)
-    last = run_line(runs[0]) if runs else "недоступно"
-    await update.message.reply_text(
-        f"🔍 <b>Мониторинг</b>\n\nРепозиторий: {html.escape(REPO)}\n"
-        f"Workflow: {html.escape(WORKFLOW)}\n"
-        f"Слежение: {'вкл' if s['watch'] else 'пауза'}\n"
-        f"Интервал: {s['interval_min']} мин.\n"
-        f"Уведомления: {'вкл' if not s['silent'] else 'тихий режим'}\n"
-        f"Последний запуск: {html.escape(last)}\n"
-        f"Последняя тревога: {html.escape(str(state.get('last_alert', 'нет'))[:40])}",
-        parse_mode="HTML")
-
-
-async def cmd_check(update, context):
-    if not is_owner(update):
-        return
-    runs = await asyncio.to_thread(fetch_runs, 5)
-    if not runs:
-        await update.message.reply_text("GitHub API недоступен или токен не задан.")
+@owner_only
+async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    pending = load_pending()
+    if not pending:
+        await update.message.reply_text("Ожидающих нет.")
         return
     lines = []
-    for r in runs:
-        line = run_line(r)
-        url = run_url(r)
-        lines.append(f'{line}\n<a href="{html.escape(url, quote=True)}">логи</a>' if url else line)
-    await update.message.reply_text("🏃 <b>Последние запуски</b>\n\n" + "\n\n".join(lines),
-                                    parse_mode="HTML", disable_web_page_preview=True)
+    for uid, p in pending.items():
+        lines.append(
+            f"• {info_html(p)} · токен <code>{p.get('token', '')}</code> · "
+            f"сообщений: {p.get('count', 1)}")
+    await update.message.reply_text(
+        "⏳ <b>Ожидают решения</b>\n\n" + "\n".join(lines), parse_mode="HTML")
 
 
-async def cmd_watch(update, context):
-    if not is_owner(update):
+@owner_only
+async def cmd_approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = context.args or []
+    if not args:
+        await update.message.reply_text("Формат: /approve ID (номер из /pending)")
         return
-    s = settings()
-    s["watch"] = not s["watch"]
-    save_json(SETTINGS_FILE, s)
-    await update.message.reply_text(f"Слежение: {'включено' if s['watch'] else 'на паузе'}")
-
-
-async def cmd_interval(update, context):
-    if not is_owner(update):
+    uid, p = find_pending(args[0])
+    if not p:
+        await update.message.reply_text("Такого запроса нет. Проверьте /pending.")
         return
+    result = await decide(context, uid, p, True)
+    try:
+        await context.bot.edit_message_text(
+            chat_id=get_owner(), message_id=p["owner_msg_id"], text=result, parse_mode="HTML")
+    except Exception:
+        pass
+    await update.message.reply_text(
+        result + "\n\nОтветьте на пересланное сообщение, чтобы написать ему.", parse_mode="HTML")
+
+
+@owner_only
+async def cmd_block(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = context.args or []
+    if not args:
+        await update.message.reply_text("Формат: /block ID (из /pending или /users)")
+        return
+    arg = args[0]
+    uid, p = find_pending(arg)
+    if p:
+        result = await decide(context, uid, p, False)
+        try:
+            await context.bot.edit_message_text(
+                chat_id=get_owner(), message_id=p["owner_msg_id"], text=result, parse_mode="HTML")
+        except Exception:
+            pass
+        await update.message.reply_text(result, parse_mode="HTML")
+        return
+    if arg.isdigit():
+        uid = str(int(arg))
+        trusted, blocked = load_trusted(), load_blocked()
+        info = trusted.pop(uid, None) or blocked.get(uid) or {"id": int(uid)}
+        save_trusted(trusted)
+        blocked[uid] = info
+        save_blocked(blocked)
+        await update.message.reply_text("🚫 " + info_html(info) + " — заблокирован.", parse_mode="HTML")
+        bump_stat("blocked")
+    else:
+        await update.message.reply_text("Нужен числовой ID пользователя.")
+
+
+@owner_only
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = context.args or []
     if not args or not args[0].isdigit():
-        await update.message.reply_text("Формат: /interval 15 (5–1440)")
+        await update.message.reply_text("Формат: /unblock ID")
         return
-    value = int(args[0])
-    if not 5 <= value <= 1440:
-        await update.message.reply_text("Укажите от 5 до 1440 минут.")
+    uid = str(int(args[0]))
+    blocked = load_blocked()
+    info = blocked.pop(uid, None)
+    save_blocked(blocked)
+    await update.message.reply_text(
+        "✅ Разблокирован: " + (info_html(info) if info else f"<code>{uid}</code>"), parse_mode="HTML")
+
+
+@owner_only
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    trusted = load_trusted()
+    if not trusted:
+        await update.message.reply_text("Доверенных пока нет.")
         return
-    s = settings()
-    s["interval_min"] = value
-    save_json(SETTINGS_FILE, s)
-    job = context.bot_data.get("monitor_job")
-    if job:
-        job.schedule_interval(value * 60)
-    await update.message.reply_text(f"✅ Интервал: {value} мин.")
+    await update.message.reply_text(
+        "✅ <b>Доверенные</b>\n\n" + "\n".join(info_html(p) for p in trusted.values()),
+        parse_mode="HTML")
 
 
-async def cmd_silence(update, context):
-    if not is_owner(update):
+@owner_only
+async def cmd_blocked(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    blocked = load_blocked()
+    if not blocked:
+        await update.message.reply_text("Заблокированных нет.")
         return
-    s = settings()
-    s["silent"] = not s["silent"]
-    save_json(SETTINGS_FILE, s)
-    await update.message.reply_text(f"Уведомления: {'включены' if not s['silent'] else 'тихий режим'}")
+    await update.message.reply_text(
+        "🚫 <b>Заблокированные</b>\n\n" + "\n".join(info_html(p) for p in blocked.values()),
+        parse_mode="HTML")
 
 
-async def cmd_history(update, context):
-    if not is_owner(update):
-        return
-    history = load_json(STATE_FILE, {}).get("history", [])
-    if not history:
-        await update.message.reply_text("Тревог пока не было.")
-        return
-    lines = [f'{h.get("time", "")[:19]} — {h.get("text", "")[:80]}' for h in history[-10:]]
-    await update.message.reply_text("📜 <b>История тревог</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+@owner_only
+async def cmd_clearpending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    n = len(load_pending())
+    save_pending({})
+    await update.message.reply_text(f"🗑 Сброшено запросов: {n}")
 
 
-def ping_bot(name: str, token: str) -> tuple[str, int | None]:
-    import time
-    start = time.monotonic()
-    try:
-        r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
-        r.raise_for_status()
-        return name, int((time.monotonic() - start) * 1000)
-    except Exception:
-        return name, None
-
-
-async def cmd_ping(update, context):
-    if not is_owner(update):
-        return
-    results = [await asyncio.to_thread(ping_bot, n, t) for n, t in BOTS.items()]
-    lines = [f'{"🟢" if ms is not None else "🔴"} {n}: {ms if ms is not None else "нет ответа"} мс'
-             for n, ms in results]
-    await update.message.reply_text("🏓 <b>Проверка ботов</b>\n\n" + "\n".join(lines), parse_mode="HTML")
-
-
-async def cmd_uptime(update, context):
-    if not is_owner(update):
-        return
-    state = load_json(STATE_FILE, {})
-    stats = state.get("bot_checks", {})
-    if not stats:
-        await update.message.reply_text("Статистики пока нет — подождите несколько проверок.")
-        return
+@owner_only
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    stats = load_json(STATS_FILE, {})
     lines = []
-    for name, data in stats.items():
-        total = data.get("ok", 0) + data.get("fail", 0)
-        if total:
-            lines.append(f"{name}: {int(data['ok'] / total * 100)}% успешных ({total} проверок)")
-    await update.message.reply_text("📈 <b>Аптайм ботов</b>\n\n" + "\n".join(lines), parse_mode="HTML")
+    for day in sorted(stats, reverse=True)[:7]:
+        d = stats[day]
+        lines.append(
+            f"{day}: ⏳ {d.get('requests', 0)} · ✅ {d.get('approved', 0)} · "
+            f"🚫 {d.get('blocked', 0)} · 📨 {d.get('forwarded', 0)} · ↩️ {d.get('replies', 0)}")
+    await update.message.reply_text(
+        "📊 <b>Статистика</b>\n\n" + ("\n".join(lines) or "Нет данных"), parse_mode="HTML")
 
 
-async def alert(context, text: str, url: str = ""):
-    if settings()["silent"]:
-        return
-    full = text + (f'\n<a href="{html.escape(url, quote=True)}">открыть в GitHub</a>' if url else "")
-    try:
-        await context.bot.send_message(get_owner(), full, parse_mode="HTML", disable_web_page_preview=True)
-    except Exception as e:
-        log.error("Не отправил тревогу: %s", e)
-    state = load_json(STATE_FILE, {})
-    state["last_alert"] = datetime.now(timezone.utc).isoformat()
-    state.setdefault("history", []).append({"time": state["last_alert"], "text": text})
-    state["history"] = state["history"][-50:]
-    save_json(STATE_FILE, state)
-
-
-async def check(context):
+@owner_only
+async def cmd_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, enabled: bool | None = None) -> None:
     s = settings()
-    if not s["watch"]:
+    s["enabled"] = not s["enabled"] if enabled is None else enabled
+    save_json(SETTINGS_FILE, s)
+    await update.message.reply_text(f"Фильтр: {'включён' if s['enabled'] else 'выключен (все сразу к вам)'}")
+
+
+# ---------------- Кнопки ----------------
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_owner(update):
+        await query.answer("Только владелец может решать", show_alert=True)
         return
-    runs = await asyncio.to_thread(fetch_runs, 5)
-    if not runs:
+    data = query.data or ""
+    if "|" not in data:
+        await query.answer()
         return
-    state = load_json(STATE_FILE, {})
-    known = state.get("known_runs", [])
-    for run in runs:
-        rid = run["id"]
-        if rid in known:
-            continue
-        known.append(rid)
-        if run.get("conclusion") == "failure":
-            await alert(context, f'❌ <b>Workflow упал!</b>\n{run_line(run)}', run_url(run))
-
-    active = any(r.get("status") == "in_progress" for r in runs)
-    latest = runs[0]
-    created = datetime.fromisoformat(latest["created_at"].replace("Z", "+00:00"))
-    age = (datetime.now(timezone.utc) - created).total_seconds() / 60
-    if not active and age > STALE_MIN and not s["silent"]:
-        last_stale = state.get("last_stale", "")
-        if last_stale[:10] != datetime.now(timezone.utc).strftime("%Y-%m-%d"):
-            await alert(context,
-                        f'⚠️ <b>Боты могут быть остановлены</b>\n'
-                        f'Последний запуск был {int(age)} мин назад, активных нет.',
-                        run_url(latest))
-            state["last_stale"] = datetime.now(timezone.utc).isoformat()
-
-    # Проверка живости ботов
-    bot_checks = state.setdefault("bot_checks", {})
-    for name, token in BOTS.items():
-        _, ms = await asyncio.to_thread(ping_bot, name, token)
-        entry = bot_checks.setdefault(name, {"ok": 0, "fail": 0, "streak": 0})
-        if ms is None:
-            entry["fail"] += 1
-            entry["streak"] += 1
-            if entry["streak"] == 2:
-                await alert(context, f'🔴 <b>Бот не отвечает:</b> {name}\nДве проверки подряд без ответа.')
-        else:
-            entry["ok"] += 1
-            entry["streak"] = 0
-
-    state["known_runs"] = known[-200:]
-    state["last_check"] = datetime.now(timezone.utc).isoformat()
-    save_json(STATE_FILE, state)
+    action, token = data.split("|", 1)
+    await query.answer()
+    if action not in ("ok", "no"):
+        return
+    uid, p = find_pending(token)
+    if not p:
+        await query.answer("Запрос уже обработан", show_alert=True)
+        return
+    result = await decide(context, uid, p, action == "ok")
+    try:
+        await query.edit_message_text(result, parse_mode="HTML")
+    except Exception as e:
+        log.debug("Не удалось обновить сообщение с кнопками: %s", e)
 
 
-def main():
+def main() -> None:
     app = Application.builder().token(TOKEN).build()
     for cmd, handler in [
-        ("start", cmd_start), ("help", cmd_help), ("status", cmd_status),
-        ("check", cmd_check), ("watch", cmd_watch),
-        ("interval", cmd_interval), ("silence", cmd_silence),
-        ("history", cmd_history), ("ping", cmd_ping),
-        ("uptime", cmd_uptime),
+        ("start", cmd_start), ("help", cmd_help), ("id", cmd_id),
+        ("pending", cmd_pending), ("approve", cmd_approve), ("block", cmd_block),
+        ("unblock", cmd_unblock), ("users", cmd_users), ("blocked", cmd_blocked),
+        ("clearpending", cmd_clearpending), ("stats", cmd_stats),
+        ("on", lambda u, c: cmd_toggle(u, c, True)),
+        ("off", lambda u, c: cmd_toggle(u, c, False)),
     ]:
         app.add_handler(CommandHandler(cmd, handler))
-    job = app.job_queue.run_repeating(check, interval=settings()["interval_min"] * 60, first=10)
-    app.bot_data["monitor_job"] = job
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND & filters.ChatType.PRIVATE,
+                                   on_user_message))
+    log.info("Assistant bot started. Owner: %s", get_owner() or "не задан")
     app.run_polling(bootstrap_retries=10, timeout=30)
 
 
