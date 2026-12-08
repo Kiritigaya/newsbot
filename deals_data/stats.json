@@ -73,7 +73,11 @@
   },
   "2026-12-07": {
     "found": 0,
-    "checks": 17,
+    "checks": 19,
     "source_errors": 1
+  },
+  "2026-12-08": {
+    "found": 0,
+    "checks": 4
   }
 }
