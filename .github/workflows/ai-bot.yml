@@ -44,16 +44,23 @@ jobs:
           git config user.email "ai-bot@users.noreply.github.com"
           mkdir -p ai_assistant/data
 
+          sync_state() {
+            git add -A ai_assistant/data
+            if ! git diff --cached --quiet; then
+              git commit -m "Update AI state" || true
+            fi
+            if ! git -c rebase.autoStash=true pull --rebase origin main; then
+              git rebase --abort 2>/dev/null || true
+              return 1
+            fi
+            git push || true
+          }
+
           # Периодически сохраняем состояние (память чата, черновики секретаря) в репозиторий
           (
             while true; do
               sleep 120
-              git add -A ai_assistant/data
-              if ! git diff --cached --quiet; then
-                git commit -m "Update AI state" || true
-                git pull --rebase origin main || { git rebase --abort || true; }
-                git push || true
-              fi
+              sync_state || true
             done
           ) &
 
@@ -66,12 +73,15 @@ jobs:
         run: |
           git config user.name "ai-bot"
           git config user.email "ai-bot@users.noreply.github.com"
-          git pull --rebase origin main || { git rebase --abort || true; }
+          rm -f .git/index.lock
           git add -A ai_assistant/data
           if ! git diff --cached --quiet; then
-            git commit -m "Update AI state"
-            git push || true
+            git commit -m "Update AI state" || true
           fi
+          if ! git -c rebase.autoStash=true pull --rebase origin main; then
+            git rebase --abort 2>/dev/null || true
+          fi
+          git push || true
 
       - name: Chain next run
         if: always()
