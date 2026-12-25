@@ -112,25 +112,25 @@ def clean_query(text: str) -> str:
 
 
 def _extract_volume(text: str) -> int | None:
-    m = re.search(
+    """Номер тома/книги из текста. Если упомянуто несколько («6 том... а 7 том?») — берём последний."""
+    text = text or ""
+    patterns = (
         r"(?:том|тома|томе|томов|книга|книги|книге|volume|vol\.?|book)\s*[№#]?\s*(\d+)",
-        text,
-        re.I,
+        r"\b(\d+)\s*(?:-?й\s+)?(?:том|тома|томе|томов|книга|книги|книге|volume|book)\b",
     )
-    if not m:
-        m = re.search(
-            r"\b(\d+)\s*(?:-?й\s+)?(?:том|тома|томе|томов|книга|книги|книге|volume|book)\b",
-            text,
-            re.I,
-        )
-    if m:
-        try:
-            n = int(m.group(1))
+    found: list[tuple[int, int]] = []
+    for pat in patterns:
+        for m in re.finditer(pat, text, re.I):
+            try:
+                n = int(m.group(1))
+            except ValueError:
+                continue
             if 1 <= n <= 100:
-                return n
-        except ValueError:
-            pass
-    return None
+                found.append((m.start(), n))
+    if not found:
+        return None
+    found.sort()
+    return found[-1][1]
 
 
 def _split_text(text: str, limit: int) -> list[str]:
