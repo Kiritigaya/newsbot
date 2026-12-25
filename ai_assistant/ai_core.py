@@ -157,7 +157,7 @@ async def _ollama(messages: list[dict], temperature: float = 0.7, max_tokens: in
         "messages": messages,
         "stream": False,
         "keep_alive": "30m",
-        "options": {"temperature": temperature, "num_ctx": 4096, "num_predict": max_tokens},
+        "options": {"temperature": temperature, "num_ctx": 8192, "num_predict": max_tokens},
     }
     async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=5.0)) as client:
         r = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
@@ -287,7 +287,8 @@ async def _pollinations(messages: list[dict], temperature: float = 0.7, max_toke
             )
         except Exception as e:  # noqa: BLE001
             last_err = str(e)
-            if attempt >= 2:
+            if attempt >= 2 or "FREE_LIMIT" in last_err:
+                # дневная квота сети исчерпана — ждать бессмысленно, переходим к следующему бэкенду
                 break
             wait = 5.0 * (attempt + 1)
             m = re.search(r"Retry after (\d+)\s*s", last_err)
@@ -486,6 +487,7 @@ async def answer(key: str, user_text: str) -> str:
     web_ctx = await _web_context(search_text)
     if web_ctx:
         messages.append({"role": "system", "content": WEB_CONTEXT_PREAMBLE + "\n\n" + web_ctx})
+        history = history[-6:]
     messages.extend(history)
     messages.append({"role": "user", "content": user_text})
     reply = await chat(messages, temperature=0.7, max_tokens=800)

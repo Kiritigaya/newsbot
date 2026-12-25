@@ -1,36 +1,36 @@
-"""Диагностика №3: llm7.io чат с доступными моделями + лимиты."""
+"""Тест: веб-поиск + локальная Ollama (fallback) в GitHub Actions."""
+import asyncio
+import os
 import sys
 import time
 
-import httpx
-
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-H = {"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"}
-MSGS = [
-    {"role": "system", "content": "Ты — ИИ-ассистент. Отвечай по-русски, кратко, опираясь только на факты из сообщения."},
-    {"role": "user", "content": "По этому материалу из вики: Амон схватил Кляйна; Кляйн узнал, что этот мир — Земля; он попал в Забытую Землю Богов и открыл путь во внешний мир. Вопрос: о чём кратко шестой том «Повелителя тайн»? Ответь 2 предложениями."},
-]
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "ai_assistant"))
+
+import web_tools  # noqa: E402
+import ai_core  # noqa: E402
 
 
-def log(*a):
-    print(*a, flush=True)
+async def show(q, do_answer=False):
+    t0 = time.time()
+    ctx = await web_tools.build_web_context(q)
+    print(f"\n=== {q} === len={len(ctx)} t={time.time()-t0:.1f}s", flush=True)
+    print(ctx[:1200], flush=True)
+    if do_answer:
+        t1 = time.time()
+        ans = await ai_core.answer("__diag__", q)
+        print(f"=== ANSWER t={time.time()-t1:.1f}s ===\n{ans}", flush=True)
+        ai_core.reset_history("__diag__")
 
 
-for model in ["deepseek-v4.1-flash", "gemini-3.6-flash", "gpt-oss:20b", "mistral-Nemo-Instruct-2407", "glm-5.3-flash", "Qwen3.8-Flash"]:
-    try:
-        t0 = time.time()
-        r = httpx.post("https://api.llm7.io/v1/chat/completions", json={"model": model, "messages": MSGS, "max_tokens": 300}, headers={**H, "Content-Type": "application/json", "Referer": "https://github.com/"}, timeout=90, follow_redirects=True)
-        log(f"[llm7 {model}] HTTP {r.status_code} t={time.time()-t0:.1f}s rl={r.headers.get('x-ratelimit-remaining','')}/{r.headers.get('x-ratelimit-limit','')}")
-        if r.status_code == 200:
-            try:
-                j = r.json()
-                log("   reply:", ((j.get("choices") or [{}])[0].get("message") or {}).get("content", "")[:500].replace("\n", " "))
-                log("   usage:", j.get("usage"))
-            except Exception:  # noqa: BLE001
-                log("   body:", r.text[:300].replace("\n", " "))
-        else:
-            log("   body:", r.text[:250].replace("\n", " "))
-    except Exception as e:  # noqa: BLE001
-        log(f"[llm7 {model}] ERR", type(e).__name__, str(e)[:150])
+async def main():
+    print("order:", ai_core.backend_order(), "| ollama model:", ai_core.OLLAMA_MODEL, flush=True)
+    print("ollama resolved:", await ai_core.resolve_ollama_model(), flush=True)
+    await show("сделай краткий пересказ повелителя тайн 6 тома", do_answer=True)
+    await show("кто такой Илон Маск")
+    await show("расскажи кратко о фильме Интерстеллар", do_answer=True)
+    await show("привет")
+    await show("какие новости в мире технологий сегодня")
+
+
+asyncio.run(main())
