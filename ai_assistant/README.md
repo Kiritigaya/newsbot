@@ -104,6 +104,16 @@ gh workflow enable "AI bot" -R Kiritigaya/newsbot
 gh workflow run ai-bot.yml -R Kiritigaya/newsbot
 ```
 
+## Локальный веб-чат в браузере (работает без интернета)
+
+Локальная Ollama (`qwen2.5:7b-instruct`) доступна не только через Telegram-бота, но и как отдельный чат в браузере — без интернета:
+
+- На рабочем столе ярлык **«Локальный ИИ»** — запускает `start_webchat.ps1` и открывает http://127.0.0.1:8765.
+- Вручную: `.\start_webchat.ps1` (запуск), `.\stop_webchat.ps1` (остановка).
+- Сервер `ai_assistant/local_chat/server.py` слушает только `127.0.0.1:8765` и проксирует запросы к Ollama (`http://127.0.0.1:11434`) потоком; страница `index.html` автономная (без внешних шрифтов, библиотек и CDN).
+- В интерфейсе: выбор модели (7B/3B/0.5B), потоковый ответ, скорость (ток/с), остановка генерации, очистка диалога, настройки (системный промпт, температура, лимит токенов); история хранится в `localStorage` браузера.
+- Нужна только запущенная Ollama; Telegram-бот и секретарь для веб-чата не требуются.
+
 ## Файлы
 
 - `ai_core.py` — вызов ИИ (облачные API / Ollama / OpenCode), память диалога, промпты, подключение веб-контекста.
@@ -111,6 +121,7 @@ gh workflow run ai-bot.yml -R Kiritigaya/newsbot
 - `secretary.py` — демон-секретарь (опрос MCP, черновики, уведомления).
 - `secretary_core.py` — состояние, кнопки, отправка через MCP.
 - `tg_mcp.py` — MCP-клиент `telegram-cloud`.
+- `local_chat/server.py`, `local_chat/index.html` — локальный веб-чат с Ollama (работает офлайн).
 - `data/chat_memory.json` — память ИИ-чата.
 - `data/secretary_state.json` — позиции в чатах и черновики.
 
