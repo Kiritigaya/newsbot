@@ -5,34 +5,20 @@ on:
 
 permissions:
   contents: read
-  models: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Call GitHub Models
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test free LLM endpoints
         run: |
-          echo "token length: ${#GITHUB_TOKEN}"
-          curl -sS -o /tmp/models.json -w "catalog HTTP %{http_code}\n" \
-            -H "Authorization: Bearer $GITHUB_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://models.github.ai/catalog/models
-          python3 - <<'EOF'
-          import json
-          try:
-              data = json.load(open('/tmp/models.json'))
-          except Exception as e:
-              print('catalog parse error:', e, open('/tmp/models.json').read()[:300])
-              raise SystemExit(0)
-          print('models:', len(data))
-          for m in data[:80]:
-              print(m.get('id'), '|', m.get('publisher'), '|', m.get('name'))
-          EOF
-          curl -sS -w "\nchat HTTP %{http_code}\n" -X POST https://models.github.ai/inference/chat/completions \
-            -H "Authorization: Bearer $GITHUB_TOKEN" \
+          echo "=== pollinations openai ==="
+          curl -sS -m 60 -w "\nHTTP %{http_code}\n" -X POST https://text.pollinations.ai/openai/chat/completions \
             -H "Content-Type: application/json" \
-            -H "Accept: application/vnd.github+json" \
-            -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Привет! Ответь одним предложением по-русски."}],"max_tokens":80}'
+            -d '{"model":"openai","messages":[{"role":"user","content":"Привет! Ответь одним предложением по-русски."}],"max_tokens":80}' | head -c 1200
+          echo ""
+          echo "=== pollinations GET ==="
+          curl -sS -m 60 -w "\nHTTP %{http_code}\n" "https://text.pollinations.ai/%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82?model=openai" | head -c 600
+          echo ""
+          echo "=== gemini no key (expect 401/403) ==="
+          curl -sS -m 30 -o /dev/null -w "HTTP %{http_code}\n" https://generativelanguage.googleapis.com/v1beta/models
