@@ -1,0 +1,87 @@
+name: AI bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ai-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Run AI bot and secretary
+        timeout-minutes: 350
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TELEGRAM_MCP_TOKEN: ${{ secrets.TELEGRAM_MCP_TOKEN }}
+          TELEGRAM_MCP_URL: ${{ secrets.TELEGRAM_MCP_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          AI_BACKEND: auto
+          AI_ONLY: '1'
+          PYTHONUNBUFFERED: '1'
+        run: |
+          git config user.name "ai-bot"
+          git config user.email "ai-bot@users.noreply.github.com"
+          mkdir -p ai_assistant/data
+
+          # Периодически сохраняем состояние (память чата, черновики секретаря) в репозиторий
+          (
+            while true; do
+              sleep 120
+              git add -A ai_assistant/data
+              if ! git diff --cached --quiet; then
+                git commit -m "Update AI state" || true
+                git pull --rebase origin main || { git rebase --abort || true; }
+                git push || true
+              fi
+            done
+          ) &
+
+          (while true; do python bot.py; echo "bot exited, restarting"; sleep 5; done) &
+          (while true; do python ai_assistant/secretary.py; echo "secretary exited, restarting"; sleep 5; done) &
+          wait
+
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "ai-bot"
+          git config user.email "ai-bot@users.noreply.github.com"
+          git pull --rebase origin main || { git rebase --abort || true; }
+          git add -A ai_assistant/data
+          if ! git diff --cached --quiet; then
+            git commit -m "Update AI state"
+            git push || true
+          fi
+
+      - name: Chain next run
+        if: always()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          sleep 10
+          curl -sS -X POST \
+            -H "Authorization: token $GH_PAT" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main"}' \
+            "https://api.github.com/repos/Kiritigaya/newsbot/actions/workflows/ai-bot.yml/dispatches"

@@ -2,7 +2,7 @@
 
 Основные команды: /start /help /news /day /week /digest /status /stats
 Источники: /sources /addsource /delsource /testsource
-Фильтры: /keywords /interval /autopilot /translate /settings
+Фильтры: /important /keywords /blockwords /maxage /interval /autopilot /translate /settings
 Избранное: /save /saved /unsave
 """
 import asyncio
@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import sys
 from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -21,7 +22,13 @@ import requests
 from deep_translator import GoogleTranslator, MyMemoryTranslator
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
-                          ContextTypes)
+                          ContextTypes, MessageHandler, filters)
+
+AI_DIR = Path(__file__).resolve().parent / "ai_assistant"
+if str(AI_DIR) not in sys.path:
+    sys.path.insert(0, str(AI_DIR))
+import ai_core  # noqa: E402
+import secretary_core  # noqa: E402
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 MAX_PER_FEED = 3
@@ -37,6 +44,11 @@ DEFAULT_SETTINGS = {
     "sources": DEFAULT_FEEDS,
     "keywords": [],
     "blocked": [],
+    # По умолчанию оставляем только важные темы (политика, войны, экономика,
+    # технологии, катастрофы). Выключить: /important off
+    "important_only": True,
+    # Новости старше этого числа часов в рассылку не попадают (0 = без ограничения)
+    "max_age_hours": int(os.environ.get("MAX_AGE_HOURS", "48")),
     "interval_min": int(os.environ.get("INTERVAL_MIN", "30")),
     "autopilot": True,
     "translate": True,
@@ -217,6 +229,59 @@ STOP_WORDS = {
     "что", "как", "это", "его", "ее", "был", "была", "были", "все", "нов", "뉴스",
 }
 
+# Строгий режим: новость должна касаться одной из важных тем.
+IMPORTANT_TOPICS = (
+    # политика и власть
+    "политик", "правительств", "президент", "премьер", "парламент", "выбор", "голосован",
+    "министр", "кабинет", "указ", "закон", "суд", "конституц", "санкц", "дипломат",
+    "переговор", "саммит", "оон", "нато", "евросоюз", "госдум",
+    "politics", "political", "government", "president", "prime minister", "parliament",
+    "election", "minister", "cabinet", "legislation", "court", "sanction", "diplomat",
+    "talks", "summit", "nato", "united nations", "policy", "vote", "lawmaker",
+    # войны, конфликты, безопасность
+    "войн", "воен", "арми", "удар", "атак", "ракет", "обстрел", "бомбардиров", "вторжен",
+    "конфликт", "фронт", "развед", "террор", "захват", "заложник", "погиб", "убит",
+    "war", "military", "strike", "attack", "missile", "troops", "invasion", "conflict",
+    "ceasefire", "truce", "hostage", "terror", "killed", "casualt", "battle", "defence",
+    "defense", "intelligence", "nuclear", "ядерн", "clash", "rally", "dead", "injured",
+    "poison", "отравлен", "ранен", "detonat", "contaminat", "химич", "разлив",
+    # экономика и финансы
+    "экономик", "инфляц", "цены", "курс", "валют", "банк", "ставк", "безработ",
+    "рынок", "акци", "бирж", "нефт", "экспорт", "импорт", "торговл", "пошлин",
+    "тариф", "ввп", "крипт", "биткоин", "инвест", "бюджет", "долг",
+    "econom", "inflation", "prices", "currency", "bank", "interest rate", "unemploy",
+    "market", "stocks", "oil", "trade", "tariff", "gdp", "crypto", "bitcoin",
+    "invest", "budget", "debt", "financial", "finance", "business",
+    # технологии и наука
+    "технолог", "интернет", "искусственный интеллект", "нейросет", "ии ", "чип",
+    "полупроводник", "робот", "космос", "спутник", "кибер", "хакер", "утечк",
+    "artificial intelligence", "chip", "semiconductor", "robot", "space",
+    "satellite", "cyber", "hack", "data breach", "quantum", "tech", "startup", "launch",
+    # катастрофы, климат, здоровье
+    "землетрясен", "наводнен", "ураган", "пожар", "катастроф", "авари", "крушен",
+    "взрыв", "эпидеми", "пандеми", "вирус", "вакцин", "болезн", "климат", "потеплен",
+    "засух", "шторм", "загрязнен", "earthquake", "flood", "hurricane", "wildfire",
+    "crash", "explosion", "pandemic", "virus", "vaccine", "climate", "drought",
+    "storm", "pollution", "outbreak", "disease", "disaster", "wild fire",
+    # право, коррупция, расследования
+    "коррупц", "расследован", "протест", "демонстрац", "арест", "приговор",
+    "права человека", "corruption", "investigation", "protest", "arrest", "verdict",
+    "human rights", "whistleblower", "data leak", "leaked documents", "fraud",
+    "demonstration", "lawsuit", "sued", "industrial accident",
+)
+
+# Явный мусор, который отсекается даже в строгом режиме.
+JUNK_TOPICS = (
+    "гороскоп", "промокод", "распродаж", "скидк", "купить", "рецепт", "спорт",
+    "футбол", "теннис", "баскетбол", "олимпи", "знаменитост", "голливуд",
+    "сериал", "кино", "фильм", "певиц", "певец", "актрис", "звезд",
+    "horoscope", "promo code", "discount", "shopping", "football", "tennis",
+    "basketball", "olympic", "celebrity", "hollywood", "movie", "recipe",
+    "nba", "lakers", "spurs", "doncic", "championship", "premier league",
+    "champions league", "asia cup", "cricket", "baseball", "ufc", "boxing",
+    "golf", "formula 1", "lineups", "playoff", "tournament", "sport",
+)
+
 
 def title_tokens(title: str) -> set[str]:
     return {w for w in re.findall(r"[a-zа-яё0-9]+", (title or "").lower())
@@ -241,6 +306,72 @@ def similar_to_recent(title: str, recent: list[str]) -> bool:
         if inter / union >= 0.55 or inter / min(len(words), len(old_words)) >= 0.8:
             return True
     return False
+
+
+def _raw_filter_text(title, summary="") -> str:
+    return f"{clean(title)} {clean(summary)}".strip().lower()
+
+
+async def _filter_text(title, summary="") -> str:
+    """Сырой текст + перевод: фильтры должны работать и на лентах не на русском."""
+    raw = _raw_filter_text(title, summary)
+    if not raw:
+        return ""
+    try:
+        translated = await asyncio.to_thread(translate_cached, raw[:500])
+    except Exception as e:
+        log.debug("Перевод для фильтра недоступен: %s", type(e).__name__)
+        translated = ""
+    return f"{raw}\n{translated.lower()}"
+
+
+async def matches_keywords(entry, keywords: list[str]) -> bool:
+    """Ключевые слова ищем в заголовке (сыром и переведённом)."""
+    words = [w.strip().lower() for w in (keywords or []) if w and w.strip()]
+    if not words:
+        return True
+    title = entry.get("title", "")
+    raw = _raw_filter_text(title)
+    if any(w in raw for w in words):
+        return True
+    full = await _filter_text(title)
+    return any(w in full for w in words)
+
+
+async def is_blocked(entry, blocked: list[str]) -> bool:
+    """Стоп-слова проверяем и в заголовке, и в тексте, на всех языках."""
+    words = [w.strip().lower() for w in (blocked or []) if w and w.strip()]
+    if not words:
+        return False
+    title, summary = entry.get("title", ""), entry.get("summary", "")
+    raw = _raw_filter_text(title, summary)
+    if any(w in raw for w in words):
+        return True
+    full = await _filter_text(title, summary)
+    return any(w in full for w in words)
+
+
+async def is_important(entry, s: dict) -> bool:
+    """Строгий режим: только важные темы, без спорта/развлечений/рекламы."""
+    if not s.get("important_only", DEFAULT_SETTINGS["important_only"]):
+        return True
+    text = await _filter_text(entry.get("title", ""), entry.get("summary", ""))
+    if not text:
+        return False
+    if any(j in text for j in JUNK_TOPICS):
+        return False
+    return any(t in text for t in IMPORTANT_TOPICS)
+
+
+def is_fresh(entry, max_age_hours: int) -> bool:
+    """Старые записи и записи без даты в рассылку не пускаем."""
+    if not max_age_hours or max_age_hours <= 0:
+        return True
+    dt = entry_date(entry)
+    if dt is None:
+        return False
+    now = datetime.now(timezone.utc)
+    return now - timedelta(hours=max_age_hours) <= dt <= now + timedelta(hours=2)
 
 
 async def build_caption(source: str, entry) -> tuple[str, str]:
@@ -291,6 +422,7 @@ async def collect_news(bot, chat_id: int, seed_only: bool = False, context=None)
     new_uids: list[str] = []
     new_titles: list[str] = []
     sent = 0
+    max_age = s.get("max_age_hours", DEFAULT_SETTINGS["max_age_hours"])
 
     for source, url in s["sources"].items():
         try:
@@ -299,24 +431,37 @@ async def collect_news(bot, chat_id: int, seed_only: bool = False, context=None)
             log.error("Ошибка загрузки %s: %s", source, e)
             record_stat("feed_errors")
             continue
+        if feed.bozo and not feed.entries:
+            log.error("Лента недоступна %s: %s", source,
+                      getattr(feed, "bozo_exception", "нет записей"))
+            record_stat("feed_errors")
+            continue
         fresh = []
         for entry in feed.entries:
             uid = entry.get("id") or entry.get("link")
             if not uid or uid in seen_set:
                 continue
-            seen_set.add(uid)
-            new_uids.append(uid)
 
             title = entry.get("title", "")
-            keys = s["keywords"]
-            if keys and not any(k.lower() in title.lower() for k in keys):
+            if not title:
                 continue
-            if any(b.lower() in title.lower() for b in s.get("blocked", [])):
+            if not is_fresh(entry, max_age):
+                continue
+            if not await matches_keywords(entry, s["keywords"]):
+                continue
+            if await is_blocked(entry, s.get("blocked", [])):
+                continue
+            if not await is_important(entry, s):
                 continue
 
             key = title_key(title)
             if similar_to_recent(title, titles + new_titles):
                 continue
+
+            # Помечаем как увиденное только после всех фильтров:
+            # отсеянное не должно навсегда пропасть из-за смены настроек.
+            seen_set.add(uid)
+            new_uids.append(uid)
             if key:
                 new_titles.append(key)
             fresh.append(entry)
@@ -359,14 +504,20 @@ async def collect_digest(hours: int) -> list[tuple[datetime, str, str, str]]:
         except Exception as e:
             log.error("Ошибка загрузки %s: %s", source, e)
             continue
+        if feed.bozo and not feed.entries:
+            log.error("Лента недоступна %s: %s", source,
+                      getattr(feed, "bozo_exception", "нет записей"))
+            continue
         for entry in feed.entries:
             dt = entry_date(entry)
             if dt is None or dt < cutoff:
                 continue
             title = entry.get("title", "")
-            if s["keywords"] and not any(k.lower() in title.lower() for k in s["keywords"]):
+            if not await matches_keywords(entry, s["keywords"]):
                 continue
-            if any(b.lower() in title.lower() for b in s.get("blocked", [])):
+            if await is_blocked(entry, s.get("blocked", [])):
+                continue
+            if not await is_important(entry, s):
                 continue
             key = title_key(title)
             if not key or similar_to_recent(title, used):
@@ -560,12 +711,18 @@ async def daily_weather(context):
 # ---------------- Команды ----------------
 async def cmd_start(update, context):
     chat_id = update.effective_chat.id
+    owner = get_chat_id()
+    if owner and chat_id != owner:
+        return  # чужой /start не должен перехватывать бота
     set_chat_id(chat_id)
     if not SEEN_FILE.exists():
         await collect_news(context.bot, chat_id, seed_only=True)
     await update.message.reply_text(
         "📰 Новостной бот готов.\n"
-        f"Интервал: {settings()['interval_min']} мин.\n\n"
+        f"Интервал: {settings()['interval_min']} мин.\n"
+        "Режим: только важные новости (/important off — выключить)\n\n"
+        "💬 Просто напишите сообщение — ответит ИИ-ассистент (/ai_reset — очистить память).\n"
+        "🤖 /secretary on|off — ИИ-секретарь для личных сообщений.\n\n"
         "Основное: /news /day /week /digest\n"
         "Управление: /settings /sources /keywords /interval /autopilot\n"
         "Полный список: /help"
@@ -588,6 +745,8 @@ async def cmd_help(update, context):
         "/testsource URL — проверить ленту\n"
         "/keywords слово1,слово2 — пропускать только эти\n"
         "/blockwords слово1,слово2 — стоп-слова (исключить)\n"
+        "/important on|off — только важные новости (вкл по умолчанию)\n"
+        "/maxage 48 — не пускать новости старше N часов (0 = выключить)\n"
         "/preview — предпросмотр новых новостей\n"
         "/interval 30 — интервал в минутах (5–1440)\n"
         "/autopilot on|off — пауза рассылки\n"
@@ -595,7 +754,12 @@ async def cmd_help(update, context):
         "/save — сохранить последнюю новость\n"
         "/saved — избранное · /unsave N — удалить из избранного\n"
         "Погода: /weather /forecast /hourly /city /weatheralerts /air\n"
-        "Прочее: /rates (курсы) /version /ping",
+        "Прочее: /rates (курсы) /version /ping\n\n"
+        "🤖 <b>ИИ-ассистент</b>\n"
+        "Просто напишите любой текст — ответит ИИ (с памятью диалога).\n"
+        "/ai_reset — очистить память диалога\n"
+        "/secretary on|off — ИИ-секретарь для личных сообщений (черновики ответов)\n"
+        "/cancel — отменить режим «свой текст» для черновика",
         parse_mode="HTML",
     )
 
@@ -634,7 +798,10 @@ async def cmd_status(update, context):
         f"Интервал: {s['interval_min']} мин.\n"
         f"Авторассылка: {'включена' if s['autopilot'] else 'на паузе'}\n"
         f"Перевод: {'включён' if s['translate'] else 'выключен'}\n"
-        f"Фильтр-слова: {', '.join(s['keywords']) or 'нет'}\n"
+        f"Режим: {'только важное' if s.get('important_only', True) else 'все новости'}\n"
+        f"Ключевые слова: {', '.join(s['keywords']) or 'нет'}\n"
+        f"Стоп-слова: {', '.join(s.get('blocked', [])) or 'нет'}\n"
+        f"Макс. возраст новости: {s.get('max_age_hours', DEFAULT_SETTINGS['max_age_hours'])} ч.\n"
         f"Отправлено сегодня: {stats.get('sent', 0)}\n"
         f"Ошибок лент сегодня: {stats.get('feed_errors', 0)}\n"
         f"Последняя проверка: {html.escape(last.get('at', 'ещё не было'))[:19]}\n"
@@ -746,22 +913,46 @@ async def cmd_blockwords(update, context):
     await update.message.reply_text("✅ Стоп-слова: " + (", ".join(s["blocked"]) or "сброшены"))
 
 
+async def cmd_maxage(update, context):
+    if not is_owner(update):
+        return
+    args = context.args or []
+    s = settings()
+    if not args or not args[0].isdigit():
+        current = s.get("max_age_hours", DEFAULT_SETTINGS["max_age_hours"])
+        await update.message.reply_text(
+            f"Сейчас новости старше {current} ч. не отправляются.\n"
+            "Формат: /maxage 48 (0 = без ограничения)")
+        return
+    value = int(args[0])
+    if not 0 <= value <= 720:
+        await update.message.reply_text("Укажите от 0 до 720 часов.")
+        return
+    s["max_age_hours"] = value
+    save_json(SETTINGS_FILE, s)
+    await update.message.reply_text(
+        f"✅ Возраст новостей: {value} ч." if value else "✅ Ограничение по дате выключено")
+
+
 async def cmd_preview(update, context):
     if not is_owner(update):
         return
     s = settings()
     seen = load_seen()
+    max_age = s.get("max_age_hours", DEFAULT_SETTINGS["max_age_hours"])
     titles = []
     for source, url in list(s["sources"].items())[:5]:
         feed = await asyncio.to_thread(feedparser.parse, url)
-        for entry in feed.entries[:5]:
+        for entry in feed.entries[:8]:
             title = entry.get("title", "")
             uid = entry.get("id") or entry.get("link")
-            if not uid or uid in seen:
+            if not uid or uid in seen or not is_fresh(entry, max_age):
                 continue
-            if s["keywords"] and not any(k.lower() in title.lower() for k in s["keywords"]):
+            if not await matches_keywords(entry, s["keywords"]):
                 continue
-            if any(b.lower() in title.lower() for b in s.get("blocked", [])):
+            if await is_blocked(entry, s.get("blocked", [])):
+                continue
+            if not await is_important(entry, s):
                 continue
             titles.append(f"• {clean(title)[:110]} — {source}")
     if not titles:
@@ -866,6 +1057,21 @@ async def cmd_translate(update, context):
     await update.message.reply_text(f"Перевод: {'включён' if s['translate'] else 'выключен'}")
 
 
+async def cmd_important(update, context):
+    if not is_owner(update):
+        return
+    args = context.args or []
+    s = settings()
+    if args and args[0].lower() in ("on", "off"):
+        s["important_only"] = args[0].lower() == "on"
+    else:
+        s["important_only"] = not s.get("important_only", True)
+    save_json(SETTINGS_FILE, s)
+    mode = ("🟢 Только важное: политика, войны, экономика, технологии, катастрофы"
+            if s["important_only"] else "⚪ Все новости из лент")
+    await update.message.reply_text(mode)
+
+
 async def cmd_settings(update, context):
     if not is_owner(update):
         return
@@ -884,8 +1090,13 @@ async def cmd_settings(update, context):
 
 async def on_button(update, context):
     query = update.callback_query
-    await query.answer()
     data = query.data or ""
+    if data.startswith("sec:"):
+        pending = await secretary_core.handle_callback(query, data, context, get_chat_id())
+        if pending and pending.startswith("edit:"):
+            context.bot_data["pending_edit"] = pending.split(":", 1)[1]
+        return
+    await query.answer()
     if data.startswith("save|"):
         token = data.split("|", 1)[1]
         item = context.bot_data.get("news_items", {}).get(token)
@@ -972,6 +1183,78 @@ async def scheduled(context):
         await collect_news(context.bot, chat_id, context=context)
 
 
+# ---------------- ИИ-ассистент и секретарь ----------------
+AI_KEY = "owner"
+
+
+async def cmd_ai_reset(update, context):
+    if not is_owner(update):
+        return
+    ai_core.reset_history(AI_KEY)
+    await update.message.reply_text("🧠 Память диалога очищена. Начинаем с чистого листа.")
+
+
+async def cmd_cancel(update, context):
+    if not is_owner(update):
+        return
+    if context.bot_data.pop("pending_edit", None):
+        await update.message.reply_text("✏️ Режим своего ответа отменён.")
+    else:
+        await update.message.reply_text("Нечего отменять.")
+
+
+async def cmd_secretary(update, context):
+    if not is_owner(update):
+        return
+    arg = context.args[0].lower() if context.args else ""
+    if arg in ("off", "выкл", "пауза"):
+        secretary_core.set_enabled(False)
+        await update.message.reply_text("⏸ ИИ-секретарь на паузе: новые личные сообщения не обрабатываются.")
+    elif arg in ("on", "вкл"):
+        secretary_core.set_enabled(True)
+        await update.message.reply_text("▶️ ИИ-секретарь включён: слежу за новыми личными сообщениями.")
+    else:
+        st = secretary_core.get_state()
+        status = "включён" if st.get("enabled", True) else "на паузе"
+        pending = secretary_core.count_pending()
+        await update.message.reply_text(
+            f"🤖 ИИ-секретарь: {status}\nОжидают решения черновиков: {pending}\n"
+            "Управление: /secretary on | off"
+        )
+
+
+async def on_ai_message(update, context):
+    """Обычный текст в личке с ботом: ИИ-чат для владельца или свой ответ секретарю."""
+    msg = update.message
+    if msg is None or update.effective_chat.type != "private":
+        return
+    owner = get_chat_id()
+    if not owner or update.effective_chat.id != owner:
+        return  # личный бот отвечает только владельцу
+    text = (msg.text or "").strip()[:4000]
+    if not text:
+        return
+    pending_edit = context.bot_data.get("pending_edit")
+    if pending_edit:
+        ok = await secretary_core.send_custom_text(update, pending_edit)
+        if ok:
+            context.bot_data.pop("pending_edit", None)
+        return
+    try:
+        await context.bot.send_chat_action(update.effective_chat.id, "typing")
+    except Exception:
+        pass
+    try:
+        reply = await ai_core.answer(AI_KEY, text)
+    except Exception as e:
+        log.warning("ИИ-чат: ошибка: %s", e)
+        await msg.reply_text("⚠️ Не получилось получить ответ ИИ. Попробуйте ещё раз чуть позже.")
+        return
+    record_stat("ai")
+    for i in range(0, len(reply), 4000):
+        await msg.reply_text(reply[i:i + 4000])
+
+
 def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
     for cmd, handler in [
@@ -981,23 +1264,32 @@ def main() -> None:
         ("sources", cmd_sources), ("addsource", cmd_addsource),
         ("delsource", cmd_delsource), ("testsource", cmd_testsource),
         ("keywords", cmd_keywords), ("blockwords", cmd_blockwords),
+        ("maxage", cmd_maxage),
         ("preview", cmd_preview), ("version", cmd_version),
         ("air", cmd_air), ("rates", cmd_rates),
         ("interval", cmd_interval),
         ("autopilot", cmd_autopilot), ("translate", cmd_translate),
+        ("important", cmd_important),
         ("settings", cmd_settings), ("saved", cmd_saved),
         ("unsave", cmd_unsave), ("ping", cmd_ping),
         ("weather", cmd_weather), ("forecast", cmd_forecast),
         ("hourly", cmd_hourly), ("city", cmd_city_weather),
         ("weatheralerts", cmd_weather_alerts),
+        ("ai_reset", cmd_ai_reset), ("secretary", cmd_secretary),
+        ("cancel", cmd_cancel),
     ]:
         app.add_handler(CommandHandler(cmd, handler))
     app.add_handler(CallbackQueryHandler(on_button))
-    job = app.job_queue.run_repeating(
-        scheduled, interval=settings()["interval_min"] * 60, first=5
-    )
-    app.bot_data["news_job"] = job
-    app.job_queue.run_daily(daily_weather, time=time(hour=8, minute=0, tzinfo=WEATHER_TZ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_ai_message))
+    # AI_ONLY=1 (ставит start_ai.ps1): бот запускается только для ИИ-чата и секретаря,
+    # без фоновой рассылки новостей. Команды /news и др. по-прежнему работают.
+    if os.environ.get("AI_ONLY", "").strip() != "1":
+        job = app.job_queue.run_repeating(
+            scheduled, interval=settings()["interval_min"] * 60, first=5
+        )
+        app.bot_data["news_job"] = job
+        app.job_queue.run_daily(daily_weather, time=time(hour=8, minute=0, tzinfo=WEATHER_TZ))
     app.run_polling(bootstrap_retries=10, timeout=30)
 
 
