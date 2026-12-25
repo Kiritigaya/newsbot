@@ -9,8 +9,8 @@
   * opencode     — бесплатная облачная модель через OpenCode CLI (агент tg-ai без инструментов).
 
 AI_BACKEND: auto | ollama | gemini | groq | openrouter | pollinations | opencode | список через запятую.
-В auto: в GitHub Actions сначала облачные (gemini → groq → openrouter → pollinations), затем ollama → opencode;
-локально: сначала ollama, затем облачные.
+В auto: в GitHub Actions сначала облачные с ключами (gemini → groq → openrouter), затем ollama (gemma3:4b в раннере),
+потом pollinations → opencode; локально: сначала ollama, затем облачные.
 """
 import asyncio
 import json
@@ -382,7 +382,9 @@ def backend_order() -> list[str]:
     if BACKEND and BACKEND != "auto":
         return [b.strip() for b in BACKEND.split(",") if b.strip()]
     if os.environ.get("GITHUB_ACTIONS"):
-        return ["gemini", "groq", "openrouter", "pollinations", "ollama", "opencode"]
+        # Ollama (gemma3:4b) в раннере даёт более чистое русское и лучше держит контекст, чем бесплатный Pollinations;
+        # Pollinations остаётся запасным, если Ollama не поднялась.
+        return ["gemini", "groq", "openrouter", "ollama", "pollinations", "opencode"]
     return ["ollama", "gemini", "groq", "openrouter", "pollinations", "opencode"]
 
 
