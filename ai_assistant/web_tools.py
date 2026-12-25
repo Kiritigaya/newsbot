@@ -9,6 +9,7 @@
 
 Всё асинхронное, с короткими таймаутами; ошибки не пробрасываются наружу.
 """
+import asyncio
 import logging
 import os
 import re
@@ -26,7 +27,7 @@ HEADERS = {
     "User-Agent": UA,
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
 }
-WIKI_UA = {"User-Agent": "tg-ai-bot/1.0 (personal Telegram assistant)"}
+WIKI_UA = {"User-Agent": "tg-ai-bot/1.0 (personal Telegram assistant; https://github.com/Kiritigaya/newsbot)"}
 TIMEOUT = httpx.Timeout(15.0, connect=6.0)
 TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 
@@ -255,10 +256,10 @@ _RELEVANCE_STOP = {
 
 def _stem(word: str) -> str:
     w = word.lower().replace("ё", "е")
-    return w[:6] if len(w) > 6 else w
+    return w[:5] if len(w) > 5 else w
 
 
-def _relevant(query: str, text: str) -> bool:
+def _relevant(query: str, text: str, title: str = "") -> bool:
     qwords = [
         w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ]+", query.lower())
         if len(w) >= 4 and w not in _RELEVANCE_STOP
@@ -266,60 +267,72 @@ def _relevant(query: str, text: str) -> bool:
     stems = {_stem(w) for w in qwords if len(_stem(w)) >= 4}
     if not stems:
         return False
+    title_l = title.lower().replace("ё", "е")
+    if all(s in title_l for s in stems):
+        return True
     low = text.lower().replace("ё", "е")
     hits = sum(1 for s in stems if s in low)
-    if len(stems) == 1:
-        return hits == 1
+    if len(stems) <= 2:
+        return hits == len(stems)
     need = max(2, int(len(stems) * 0.6 + 0.999))
     return hits >= need
 
 
+async def _get_json(client: httpx.AsyncClient, url: str, params: dict, attempts: int = 3):
+    """GET JSON с повтором при 429/5xx (у Википедии и Fandom бывают лимиты на общие IP GitHub Actions)."""
+    delay = 2.0
+    for i in range(attempts):
+        try:
+            r = await client.get(url, params=params, headers=WIKI_UA, timeout=httpx.Timeout(15.0, connect=5.0))
+        except Exception as e:  # noqa: BLE001
+            log.debug("GET %s error: %s", url, e)
+            if i < attempts - 1:
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 8.0)
+            continue
+        if r.status_code == 200:
+            try:
+                return r.json()
+            except ValueError:
+                return None
+        if r.status_code in (429, 500, 502, 503, 504) and i < attempts - 1:
+            ra = r.headers.get("retry-after", "")
+            try:
+                wait = min(float(ra), 20.0)
+            except ValueError:
+                wait = delay
+            log.info("HTTP %s %s — повтор через %.0f с", r.status_code, url, wait)
+            await asyncio.sleep(wait)
+            delay = min(delay * 1.5, 8.0)
+            continue
+        return None
+    return None
+
+
 async def _wiki_search(client: httpx.AsyncClient, lang: str, query: str, limit: int = 4) -> list[tuple[str, str]]:
-    try:
-        r = await client.get(
-            f"https://{lang}.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "list": "search",
-                "srsearch": query,
-                "format": "json",
-                "srlimit": limit,
-            },
-            headers=WIKI_UA,
-            timeout=httpx.Timeout(10.0, connect=5.0),
-        )
-        if r.status_code != 200:
-            return []
-        return [(x.get("title", ""), x.get("snippet", "")) for x in r.json().get("query", {}).get("search", [])]
-    except Exception as e:  # noqa: BLE001
-        log.debug("wiki search %s error: %s", lang, e)
+    data = await _get_json(
+        client,
+        f"https://{lang}.wikipedia.org/w/api.php",
+        {"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": limit},
+    )
+    if not isinstance(data, dict):
         return []
+    return [(x.get("title", ""), x.get("snippet", "")) for x in data.get("query", {}).get("search", [])]
 
 
 async def _wiki_extract(client: httpx.AsyncClient, lang: str, title: str, limit: int = 2200) -> str:
-    try:
-        r = await client.get(
-            f"https://{lang}.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "prop": "extracts",
-                "explaintext": "1",
-                "titles": title,
-                "format": "json",
-                "redirects": "1",
-            },
-            headers=WIKI_UA,
-            timeout=httpx.Timeout(12.0, connect=5.0),
-        )
-        if r.status_code != 200:
-            return ""
-        pages = r.json().get("query", {}).get("pages", {})
-        for page in pages.values():
-            ex = _norm(page.get("extract", ""))
-            if ex:
-                return ex[:limit]
-    except Exception as e:  # noqa: BLE001
-        log.debug("wiki extract error: %s", e)
+    data = await _get_json(
+        client,
+        f"https://{lang}.wikipedia.org/w/api.php",
+        {"action": "query", "prop": "extracts", "explaintext": "1", "titles": title, "format": "json", "redirects": "1"},
+    )
+    if not isinstance(data, dict):
+        return ""
+    pages = data.get("query", {}).get("pages", {})
+    for page in pages.values():
+        ex = _norm(page.get("extract", ""))
+        if ex:
+            return ex[:limit]
     return ""
 
 
@@ -329,8 +342,8 @@ async def _wikipedia_context(client: httpx.AsyncClient, query: str, lang: str) -
         return chunks
     if lang == "ru":
         hits = await _wiki_search(client, "ru", query)
-        for title, snippet in hits[:2]:
-            if not _relevant(query, title + " " + snippet):
+        for title, snippet in hits[:3]:
+            if not _relevant(query, title + " " + snippet, title):
                 continue
             ex = await _wiki_extract(client, "ru", title, 1400)
             if ex:
@@ -338,8 +351,8 @@ async def _wikipedia_context(client: httpx.AsyncClient, query: str, lang: str) -
                 break
         en_query = await translate(client, query, "ru", "en") if has_cyrillic(query) else query
         hits = await _wiki_search(client, "en", en_query)
-        for title, snippet in hits[:2]:
-            if not _relevant(en_query, title + " " + snippet):
+        for title, snippet in hits[:3]:
+            if not _relevant(en_query, title + " " + snippet, title):
                 continue
             ex = await _wiki_extract(client, "en", title, 1600)
             if ex:
@@ -348,8 +361,8 @@ async def _wikipedia_context(client: httpx.AsyncClient, query: str, lang: str) -
                 break
     else:
         hits = await _wiki_search(client, "en", query)
-        for title, snippet in hits[:2]:
-            if not _relevant(query, title + " " + snippet):
+        for title, snippet in hits[:3]:
+            if not _relevant(query, title + " " + snippet, title):
                 continue
             ex = await _wiki_extract(client, "en", title, 1800)
             if ex:
