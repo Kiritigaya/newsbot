@@ -478,13 +478,15 @@ async def answer(key: str, user_text: str) -> str:
 
     search_text = user_text
     if history:
-        prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user"), "")
         followup = len(user_text) < 90 and not re.search(r"https?://", user_text) and (
             re.match(r"^(?:а|и|ну|ещё|еще|потом|дальше|подробнее|продолжи|перескажи|расскажи|используй|поищи|найди)\b", user_text.strip(), re.I)
             or re.search(r"(?:том|тома|томе|книг|volume|vol\.?)\s*\d+", user_text, re.I)
         )
-        if followup and prev_user and prev_user not in search_text:
-            search_text = f"{prev_user} {user_text}"
+        if followup:
+            prev_users = [m.get("content", "") for m in history if m.get("role") == "user"][-3:]
+            prefix = " ".join(u.strip() for u in prev_users if u and u.strip() and u.strip() not in user_text)
+            if prefix:
+                search_text = f"{prefix} {user_text}"
     web_ctx = await _web_context(search_text)
     if web_ctx:
         messages.append({"role": "system", "content": WEB_CONTEXT_PREAMBLE + "\n\n" + web_ctx})
