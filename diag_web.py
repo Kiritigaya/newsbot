@@ -1,4 +1,4 @@
-"""Диагностика веб-поиска №4: альтернативные поисковые API, Fandom детали."""
+"""Диагностика веб-поиска №5: ru fandom детали, cross-wiki поиск Fandom, mwmbl, перевод запроса, duck.ai."""
 import json
 import re
 import sys
@@ -11,7 +11,6 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 H = {"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"}
-Q = "Повелитель тайн 6 том краткое содержание"
 
 
 def log(*a):
@@ -31,84 +30,58 @@ def req(name, method, url, **kw):
         return None
 
 
-def summarize_json_search(name, r, keys=("title", "url", "description")):
-    if r is None or r.status_code != 200:
-        return
-    try:
-        d = r.json()
-    except Exception:  # noqa: BLE001
-        log("   not json:", r.text[:150].replace("\n", " "))
-        return
-    items = []
-    if isinstance(d, dict):
-        for k in ("results", "web", "data", "items"):
-            if isinstance(d.get(k), list):
-                items = d[k]
-                break
-        else:
-            log("   dict keys:", list(d)[:8])
-            return
-    elif isinstance(d, list):
-        items = [x for x in d if isinstance(x, dict)]
-    log("   n_results:", len(items), "| first:", [str(x.get("title", ""))[:50] for x in items[:3]])
-    for it in items[:3]:
-        log("    *", str(it.get("title", ""))[:70], "|", str(it.get("url", ""))[:70], "|", str(it.get("description", ""))[:100])
-
-
-# 1. 4get instances
-for inst in ["https://4get.ca", "https://4get.silly.computer", "https://4get.konakona.moe", "https://4get.dcs0.hu", "https://4get.lol", "https://4get.sudovanilla.org", "https://4get.perennialte.ch", "https://4get.didyou.men", "https://4get.nerdvpn.de", "https://4get.rooster.lol", "https://4get.uwuclub.org"]:
-    r = req("4get " + inst, "GET", inst + "/api/v1/web", params={"s": Q}, headers={**H, "Accept": "application/json"})
-    if r is not None and r.status_code == 200:
-        try:
-            d = r.json()
-            items = d[1:] if isinstance(d, list) else []
-            log("   n:", len(items), [str(x.get("title", ""))[:45] for x in items[:3]])
-        except Exception as e:  # noqa: BLE001
-            log("   err:", e, r.text[:120].replace("\n", " "))
-
-# 2. LibreY instances
-for inst in ["https://librey.org", "https://search.davidovski.xyz", "https://librey.kieranhomes.com", "https://search.funami.tech", "https://librey.4rst.com"]:
-    r = req("librey " + inst, "GET", inst + "/api/v1/web", params={"s": Q})
-    if r is not None and r.status_code == 200:
-        summarize_json_search("librey", r)
-
-# 3. Stract
-r = req("stract", "POST", "https://stract.com/beta/api/search", json={"query": Q}, headers={**H, "Content-Type": "application/json", "Accept": "application/json"})
-if r is not None:
-    log("   body:", r.text[:300].replace("\n", " "))
-
-# 4. Mwmbl
-r = req("mwmbl", "GET", "https://api.mwmbl.org/search", params={"q": Q})
-if r is not None:
-    log("   body:", r.text[:300].replace("\n", " "))
-
-# 5. Fandom unified variants
-for name, url, params in [
-    ("funified_a", "https://services.fandom.com/unified-search/page-search", {"query": "Lord of the Mysteries", "limit": 5, "page": 1, "namespace": 0, "language": "en"}),
-    ("funified_b", "https://services.fandom.com/unified-search/page-search", {"query": "Lord of the Mysteries", "limit": 5, "lang": "en"}),
-    ("funified_c", "https://www.fandom.com/api/v1/Search/List", {"query": "Lord of the Mysteries", "limit": 5}),
-]:
-    r = req(name, "GET", url, params=params, headers={**H, "Accept": "application/json", "User-Agent": "tg-ai-bot/1.0"})
-    if r is not None and r.status_code == 200:
-        log("   body:", r.text[:350].replace("\n", " "))
-
-# 6. ru fandom: страницы про том 6
+# 1. ru fandom page details
 ru = "https://lordofthemysteries.fandom.com/ru/api.php"
-for q in ["Искатель Света", "Том 6 Искатель Света", "6 том"]:
-    r = req("fandom_ru_search " + q, "GET", ru, params={"action": "query", "list": "search", "srsearch": q, "format": "json", "srlimit": "5"}, headers={"User-Agent": "tg-ai-bot/1.0"})
-    if r is not None and r.status_code == 200:
-        try:
-            log("   ", [x["title"] for x in r.json()["query"]["search"]])
-        except Exception as e:  # noqa: BLE001
-            log("   err", e)
+r = req("ru_page", "GET", ru, params={"action": "parse", "page": "Повелитель Тайн (Роман)", "prop": "text", "format": "json", "redirects": "1"}, headers={"User-Agent": "tg-ai-bot/1.0"})
+if r is not None and r.status_code == 200:
+    try:
+        html = r.json()["parse"]["text"]["*"]
+        s = BeautifulSoup(html, "lxml")
+        anchors = [(a.get("title", ""), a.get_text(" ", strip=True)[:50]) for a in s.find_all("a") if any(k in (a.get("title", "") + a.get_text(" ", strip=True)) for k in ("Искатель", "Том 6", "Том 7", "Том 5", "Том 1"))]
+        log("   anchors:", anchors[:20])
+        txt = s.get_text("\n", strip=True)
+        idx = txt.find("Искатель Света")
+        log("   around:", re.sub(r"\s+", " ", txt[max(0, idx - 200): idx + 900]))
+        # headings
+        log("   headings:", [h.get_text(" ", strip=True)[:60] for h in s.find_all(["h2", "h3", "h4"]) if "Том" in h.get_text() or "Искател" in h.get_text()][:20])
+    except Exception as e:  # noqa: BLE001
+        log("   err", e, r.text[:150])
 
-# 7. en fandom timeline/synopsis pages
-en = "https://lordofthemysteries.fandom.com/api.php"
-for title in ["Volume 6: Lightseeker/Timeline of Major Events", "Volume 6: Lightseeker"]:
-    r = req("fandom_en " + title, "GET", en, params={"action": "parse", "page": title, "prop": "wikitext", "format": "json", "redirects": "1"}, headers={"User-Agent": "tg-ai-bot/1.0"})
+# 2. Fandom cross-wiki search
+for name, url, params in [
+    ("fandom_site_search", "https://www.fandom.com/search", {"query": "Lord of the Mysteries"}),
+    ("fandom_community_search", "https://community.fandom.com/wiki/Special:Search", {"query": "Lord of the Mysteries", "scope": "cross-wiki"}),
+    ("funified_err", "https://services.fandom.com/unified-search/page-search", {"query": "Lord of the Mysteries", "limit": 5, "page": 1, "namespace": 0, "language": "en"}),
+]:
+    r = req(name, "GET", url, params=params, headers={**H, "Accept": "application/json, text/html"})
+    if r is not None:
+        if "search?query" in name or "community" in name:
+            s = BeautifulSoup(r.text, "lxml")
+            log("   title:", s.title.get_text()[:60] if s.title else None, "| topic:", r.text.count("Mysteries"), "| text:", re.sub(r"\s+", " ", s.get_text(" ", strip=True))[:300])
+        else:
+            log("   body:", r.text[:400].replace("\n", " "))
+
+# 2b. Fandom search via Jina
+for name, tgt in [("jina_fandom_search", "https://www.fandom.com/search?query=" + up.quote("Lord of the Mysteries"))]:
+    r = req(name, "GET", "https://r.jina.ai/" + tgt, headers={"User-Agent": UA}, timeout=40)
+    if r is not None:
+        log("   body:", r.text[:700].replace("\n", " | "))
+
+# 3. mwmbl
+r = req("mwmbl_s", "GET", "https://api.mwmbl.org/search", params={"s": "Повелитель тайн 6 том краткое содержание"})
+if r is not None:
+    log("   body:", r.text[:500].replace("\n", " "))
+
+# 4. translate query ru->en
+for text in ["повелитель тайн 6 том", "повелитель тайн 6 том краткое содержание", "Повелитель тайн. Том 6"]:
+    r = req("tr_ru_en", "GET", "https://translate.googleapis.com/translate_a/single", params={"client": "gtx", "sl": "ru", "tl": "en", "dt": "t", "q": text})
     if r is not None and r.status_code == 200:
         try:
-            wt = r.json()["parse"]["wikitext"]["*"]
-            log("   wikitext len:", len(wt), "| head:", wt[:700].replace("\n", " | "))
+            log("   ", text, "=>", r.json()[0][0][0])
         except Exception as e:  # noqa: BLE001
-            log("   err", e, r.text[:150])
+            log("   err", e, r.text[:120])
+
+# 5. duck.ai handshake
+r = req("duckai_status", "GET", "https://duckduckgo.com/duckchat/v1/status", headers={**H, "x-vqd-accept": "1", "Referer": "https://duckduckgo.com/", "Origin": "https://duckduckgo.com"})
+if r is not None:
+    log("   vqd:", "x-vqd-4" in r.headers, "| ct:", r.headers.get("content-type"), "| body:", r.text[:120])
