@@ -1,0 +1,38 @@
+name: AI test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  models: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call GitHub Models
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "token length: ${#GITHUB_TOKEN}"
+          curl -sS -o /tmp/models.json -w "catalog HTTP %{http_code}\n" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://models.github.ai/catalog/models
+          python3 - <<'EOF'
+          import json
+          try:
+              data = json.load(open('/tmp/models.json'))
+          except Exception as e:
+              print('catalog parse error:', e, open('/tmp/models.json').read()[:300])
+              raise SystemExit(0)
+          print('models:', len(data))
+          for m in data[:80]:
+              print(m.get('id'), '|', m.get('publisher'), '|', m.get('name'))
+          EOF
+          curl -sS -w "\nchat HTTP %{http_code}\n" -X POST https://models.github.ai/inference/chat/completions \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/vnd.github+json" \
+            -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Привет! Ответь одним предложением по-русски."}],"max_tokens":80}'
