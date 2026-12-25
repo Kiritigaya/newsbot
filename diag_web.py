@@ -1,5 +1,6 @@
-"""Тест веб-контекста (web_tools) в GitHub Actions."""
+"""Тест веб-контекста (web_tools) в GitHub Actions — v2."""
 import asyncio
+import io
 import os
 import sys
 import time
@@ -11,21 +12,24 @@ import web_tools  # noqa: E402
 import ai_core  # noqa: E402
 
 
-async def main():
-    print("pollinations model:", ai_core.POLLINATIONS_MODEL, "| order:", ai_core.backend_order(), flush=True)
-    print("clean:", repr(web_tools.clean_query("сделай краткий пересказ повелителя тайн 6 тома")), flush=True)
-    print("translate:", await web_tools.translate(None, "", "auto", "ru") if False else "", flush=True)
-
-    for q in ["сделай краткий пересказ повелителя тайн 6 тома", "что такое квантовая запутанность"]:
-        t0 = time.time()
-        ctx = await web_tools.build_web_context(q)
-        print(f"\n=== {q} === len={len(ctx)} t={time.time()-t0:.1f}s", flush=True)
-        print(ctx, flush=True)
-
+async def show(q, do_answer=False):
     t0 = time.time()
-    ans = await ai_core.answer("__diag__", "сделай краткий пересказ повелителя тайн 6 тома")
-    print(f"\n=== ANSWER t={time.time()-t0:.1f}s ===\n{ans}", flush=True)
-    ai_core.reset_history("__diag__")
+    ctx = await web_tools.build_web_context(q)
+    print(f"\n=== {q} === len={len(ctx)} t={time.time()-t0:.1f}s", flush=True)
+    print(ctx, flush=True)
+    if do_answer:
+        t1 = time.time()
+        ans = await ai_core.answer("__diag__", q)
+        print(f"=== ANSWER t={time.time()-t1:.1f}s ===\n{ans}", flush=True)
+        ai_core.reset_history("__diag__")
+
+
+async def main():
+    print("order:", ai_core.backend_order(), "| model:", ai_core.POLLINATIONS_MODEL, flush=True)
+    await show("сделай краткий пересказ повелителя тайн 6 тома", do_answer=True)
+    await show("кто такой Илон Маск")
+    await show("расскажи кратко о фильме Интерстеллар")
+    await show("привет")
 
 
 asyncio.run(main())

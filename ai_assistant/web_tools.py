@@ -239,23 +239,39 @@ async def fetch_url(client: httpx.AsyncClient, url: str) -> str:
 
 
 # ---------------- Wikipedia ----------------
+_RELEVANCE_STOP = {
+    "какой", "какая", "какое", "какие", "такой", "такая", "такое", "такие",
+    "этот", "эта", "эти", "это", "что", "кто", "где", "когда", "почему", "зачем", "как",
+    "значит", "такое", "краткий", "краткое", "кратко", "пересказ", "содержание", "расскажи",
+    "подробно", "книга", "книги", "книге", "книгу", "том", "тома", "томе", "томов",
+    "роман", "романа", "серия", "цикл", "автор", "автора", "часть", "глава", "главы",
+    "про", "для", "или", "если", "при", "над", "под", "без", "его", "ее", "они", "она",
+    "все", "уже", "еще", "был", "была", "было", "были", "будет", "может", "можно",
+    "нужно", "надо", "очень", "самый", "самая", "самое", "этого", "этой", "этом",
+    "volume", "vol", "book", "the", "and", "for", "with", "what", "who", "about", "from",
+    "summary", "series", "novel", "part", "chapter",
+}
+
+
 def _stem(word: str) -> str:
     w = word.lower().replace("ё", "е")
-    return w[:5] if len(w) > 6 else w
+    return w[:6] if len(w) > 6 else w
 
 
 def _relevant(query: str, text: str) -> bool:
-    qwords = [w for w in re.findall(r"[\w]+", query.lower()) if len(w) >= 4]
-    if not qwords:
-        return False
+    qwords = [
+        w for w in re.findall(r"[a-zA-Zа-яА-ЯёЁ]+", query.lower())
+        if len(w) >= 4 and w not in _RELEVANCE_STOP
+    ]
     stems = {_stem(w) for w in qwords if len(_stem(w)) >= 4}
     if not stems:
         return False
     low = text.lower().replace("ё", "е")
     hits = sum(1 for s in stems if s in low)
-    if len(stems) <= 2:
-        return hits >= max(1, len(stems) // 2 + len(stems) % 2)
-    return hits >= 2
+    if len(stems) == 1:
+        return hits == 1
+    need = max(2, int(len(stems) * 0.6 + 0.999))
+    return hits >= need
 
 
 async def _wiki_search(client: httpx.AsyncClient, lang: str, query: str, limit: int = 4) -> list[tuple[str, str]]:
@@ -383,18 +399,66 @@ async def _fandom_page(client: httpx.AsyncClient, domain: str, lang: str | None,
     for tag in soup(["script", "style", "noscript", "sup", "table"]):
         tag.decompose()
     root = soup.select_one(".mw-parser-output") or soup
-    sections: dict[str, str] = {}
-    for h in root.find_all(["h2", "h3"]):
-        name = h.get_text(" ", strip=True).strip("[] ")
-        buf: list[str] = []
-        for sib in h.find_next_siblings():
-            if sib.name in ("h2", "h3"):
-                break
-            buf.append(sib.get_text(" ", strip=True))
-        txt = _norm(" ".join(buf))
-        if name and txt and name not in sections:
-            sections[name] = txt
+    sections = _extract_sections(root)
     return {"title": title, "full": _norm(root.get_text("\n", strip=True)), "sections": sections}
+
+
+def _heading_name(node) -> str:
+    name = node.get_text(" ", strip=True).strip("[] ")
+    name = re.sub(r"\s*\[\s*(?:edit|править|править код)\s*\]\s*$", "", name, flags=re.I).strip()
+    return name
+
+
+def _is_heading_wrapper(tag) -> bool:
+    if tag.name not in ("div", "section"):
+        return False
+    classes = " ".join(tag.get("class") or [])
+    if "mw-heading" not in classes and "mw-heading2" not in classes and "mw-heading3" not in classes:
+        return False
+    return bool(tag.find(["h2", "h3"], recursive=False))
+
+
+def _extract_sections(root) -> dict[str, str]:
+    """Делит html на секции по h2/h3 (учитывает обёртки div.mw-heading в новых MediaWiki/Fandom)."""
+    sections: dict[str, str] = {}
+    cur: str | None = None
+    buf: list[str] = []
+
+    def flush():
+        if cur is not None:
+            txt = _norm(" ".join(buf))
+            if txt and cur not in sections:
+                sections[cur] = txt
+
+    for child in root.children:
+        if getattr(child, "name", None) is None:
+            continue
+        h = None
+        if child.name in ("h2", "h3"):
+            h = child
+        elif _is_heading_wrapper(child):
+            h = child.find(["h2", "h3"])
+        if h is not None:
+            flush()
+            buf = []
+            cur = _heading_name(h) or None
+            continue
+        if cur is not None:
+            buf.append(child.get_text(" ", strip=True))
+    flush()
+    if not sections:
+        # запасной вариант — плоский обход заголовков
+        for h in root.find_all(["h2", "h3"]):
+            name = _heading_name(h)
+            buf = []
+            for sib in h.find_next_siblings():
+                if sib.name in ("h2", "h3") or _is_heading_wrapper(sib):
+                    break
+                buf.append(sib.get_text(" ", strip=True))
+            txt = _norm(" ".join(buf))
+            if name and txt and name not in sections:
+                sections[name] = txt
+    return sections
 
 
 def _pick_section(sections: dict[str, str], names: tuple[str, ...]) -> str:
@@ -414,39 +478,55 @@ async def _fandom_context(client: httpx.AsyncClient, cfg: dict, user_text: str, 
     chunks: list[str] = []
 
     if volume:
-        titles = await _fandom_search(client, domain, en_lang, f"Volume {volume} {en_title}", limit=6)
-        cands = [t for t in titles if re.match(rf"Volume\s+{volume}\b", t, re.I)][:4]
-        # если поиск с названием не дал результатов — ищем просто "Volume N"
-        if not cands:
-            titles = await _fandom_search(client, domain, en_lang, f"Volume {volume}", limit=6)
-            cands = [t for t in titles if re.match(rf"Volume\s+{volume}\b", t, re.I)][:4]
+        exclude = [x.lower() for x in cfg.get("exclude", ("author's note", "circle of inevitability"))]
+        all_titles: list[str] = []
+        for q in (f"Volume {volume} {en_title}", f"Volume {volume}"):
+            all_titles += await _fandom_search(client, domain, en_lang, q, limit=8)
+        cands: list[str] = []
+        for t in all_titles:
+            tl = t.lower()
+            if t in cands or "/" in t:
+                continue
+            if not re.match(rf"volume\s+{volume}\b", tl):
+                continue
+            if any(x in tl for x in exclude):
+                continue
+            cands.append(t)
+        # страницы с явным названием "Volume N: ..." — в приоритете
+        colon = [t for t in cands if re.match(rf"volume\s+{volume}\s*:", t, re.I)]
+        if colon:
+            cands = colon
         best: tuple[int, dict] | None = None
-        for t in cands:
+        for t in cands[:4]:
             page = await _fandom_page(client, domain, en_lang, t)
             if not page:
                 continue
             full_l = page["full"].lower()
             sec_names = {k.lower() for k in page["sections"]}
+            syn_size = len(_pick_section(page["sections"], ("synopsis", "plot", "сюжет")))
             score = 0
             if en_title.lower() in full_l:
                 score += 5
+            if en_title.lower() in t.lower():
+                score += 2
             if any(n in sec_names for n in ("synopsis", "plot", "сюжет")):
                 score += 3
-            if f"{en_title.lower()}" in t.lower():
+            if syn_size > 200:
                 score += 2
-            if "circle of inevitability" in t.lower():
+            if any(x in t.lower() for x in exclude):
+                score -= 6
+            if any(x in full_l[:500] for x in exclude):
                 score -= 4
-            if "circle of inevitability" in full_l and en_title.lower() not in full_l:
-                score -= 5
             if best is None or score > best[0]:
                 best = (score, page)
-            if score >= 8:
+            if score >= 10:
                 break
         if best and best[0] > 0:
             page = best[1]
             syn = _pick_section(page["sections"], ("synopsis", "plot", "сюжет"))
             meaning = _pick_section(page["sections"], ("title meaning",))
-            body = syn or page["full"]
+            overview = _pick_section(page["sections"], ("overview", "обзор"))
+            body = syn or overview or page["full"]
             if lang == "ru":
                 body = await translate(client, body[:1800], "en", "ru")
                 if meaning:
@@ -523,19 +603,24 @@ async def build_web_context(user_text: str, lang: str | None = None) -> str:
                     chunks.append(f"[{title}]\n{content[:900]}\nИсточник: {url}")
 
             # 2.2 Fandom (известные франшизы)
+            fandom_specific = False
             for cfg in FANDOM_WIKIS:
                 if cfg["pattern"].search(user_text) or cfg["pattern"].search(query):
                     try:
-                        chunks.extend(await _fandom_context(client, cfg, user_text, lang))
+                        fc = await _fandom_context(client, cfg, user_text, lang)
+                        if fc:
+                            chunks.extend(fc)
+                            fandom_specific = bool(_extract_volume(user_text))
                     except Exception as e:  # noqa: BLE001
                         log.warning("Fandom error: %s", e)
                     break
 
-            # 2.3 Wikipedia
-            try:
-                chunks.extend(await _wikipedia_context(client, query, lang))
-            except Exception as e:  # noqa: BLE001
-                log.warning("Wikipedia error: %s", e)
+            # 2.3 Wikipedia (если фан-вики уже дала материал по тому — она важнее)
+            if not fandom_specific:
+                try:
+                    chunks.extend(await _wikipedia_context(client, query, lang))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Wikipedia error: %s", e)
 
     # убираем дубликаты и ограничиваем общий размер
     seen: set[str] = set()
