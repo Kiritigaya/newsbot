@@ -1,4 +1,4 @@
-"""Диагностика веб-поиска №5: ru fandom детали, cross-wiki поиск Fandom, mwmbl, перевод запроса, duck.ai."""
+"""Диагностика веб-поиска №6: ru fandom том 6, Mwmbl полностью, litres/fantlab."""
 import json
 import re
 import sys
@@ -17,71 +17,84 @@ def log(*a):
     print(*a, flush=True)
 
 
-def req(name, method, url, **kw):
-    kw.setdefault("headers", H)
-    kw.setdefault("timeout", 15)
-    kw.setdefault("follow_redirects", True)
+def get(name, url, params=None, headers=None, timeout=20):
     try:
-        r = httpx.request(method, url, **kw)
-        log(f"[{name}] HTTP {r.status_code} len={len(r.content)} ct={r.headers.get('content-type','')[:30]}")
+        r = httpx.get(url, params=params, headers=headers or H, timeout=timeout, follow_redirects=True)
+        log(f"[{name}] HTTP {r.status_code} len={len(r.content)}")
         return r
     except Exception as e:  # noqa: BLE001
         log(f"[{name}] ERR {type(e).__name__}: {str(e)[:110]}")
         return None
 
 
-# 1. ru fandom page details
+def clean(s, n=200):
+    return re.sub(r"\s+", " ", s).strip()[:n]
+
+
+# 1. ru fandom: страница тома 6
 ru = "https://lordofthemysteries.fandom.com/ru/api.php"
-r = req("ru_page", "GET", ru, params={"action": "parse", "page": "Повелитель Тайн (Роман)", "prop": "text", "format": "json", "redirects": "1"}, headers={"User-Agent": "tg-ai-bot/1.0"})
-if r is not None and r.status_code == 200:
+for title in ["Том 6: Искатель Света", "Том 1: Клоун"]:
+    r = get("ru_vol " + title, ru, {"action": "parse", "page": title, "prop": "text", "format": "json", "redirects": "1"}, headers={"User-Agent": "tg-ai-bot/1.0"})
+    if r is not None:
+        if r.status_code == 200:
+            try:
+                j = r.json()
+                if "error" in j:
+                    log("   error:", j["error"])
+                else:
+                    s = BeautifulSoup(j["parse"]["text"]["*"], "lxml")
+                    t = s.get_text("\n", strip=True)
+                    log("   headings:", [h.get_text(" ", strip=True)[:50] for h in s.find_all(["h2", "h3", "h4"])][:15])
+                    log("   text:", clean(t, 1800))
+            except Exception as e:  # noqa: BLE001
+                log("   err", e, r.text[:150])
+        else:
+            log("   body:", r.text[:150])
+
+# 2. Mwmbl
+def mwmbl(q):
+    r = get("mwmbl " + q[:35], "https://api.mwmbl.org/search", {"s": q}, timeout=20)
+    if r is None or r.status_code != 200:
+        return
     try:
-        html = r.json()["parse"]["text"]["*"]
-        s = BeautifulSoup(html, "lxml")
-        anchors = [(a.get("title", ""), a.get_text(" ", strip=True)[:50]) for a in s.find_all("a") if any(k in (a.get("title", "") + a.get_text(" ", strip=True)) for k in ("Искатель", "Том 6", "Том 7", "Том 5", "Том 1"))]
-        log("   anchors:", anchors[:20])
-        txt = s.get_text("\n", strip=True)
-        idx = txt.find("Искатель Света")
-        log("   around:", re.sub(r"\s+", " ", txt[max(0, idx - 200): idx + 900]))
-        # headings
-        log("   headings:", [h.get_text(" ", strip=True)[:60] for h in s.find_all(["h2", "h3", "h4"]) if "Том" in h.get_text() or "Искател" in h.get_text()][:20])
+        data = r.json()
     except Exception as e:  # noqa: BLE001
         log("   err", e, r.text[:150])
+        return
+    log("   n:", len(data))
+    for it in data[:8]:
+        title = "".join(x.get("value", "") for x in it.get("title", [])) if isinstance(it.get("title"), list) else str(it.get("title", ""))
+        extract = "".join(x.get("value", "") for x in it.get("extract", [])) if isinstance(it.get("extract"), list) else str(it.get("extract", ""))
+        log("    *", clean(title, 80), "|", it.get("url", "")[:90], "|", clean(extract, 130))
 
-# 2. Fandom cross-wiki search
-for name, url, params in [
-    ("fandom_site_search", "https://www.fandom.com/search", {"query": "Lord of the Mysteries"}),
-    ("fandom_community_search", "https://community.fandom.com/wiki/Special:Search", {"query": "Lord of the Mysteries", "scope": "cross-wiki"}),
-    ("funified_err", "https://services.fandom.com/unified-search/page-search", {"query": "Lord of the Mysteries", "limit": 5, "page": 1, "namespace": 0, "language": "en"}),
-]:
-    r = req(name, "GET", url, params=params, headers={**H, "Accept": "application/json, text/html"})
-    if r is not None:
-        if "search?query" in name or "community" in name:
-            s = BeautifulSoup(r.text, "lxml")
-            log("   title:", s.title.get_text()[:60] if s.title else None, "| topic:", r.text.count("Mysteries"), "| text:", re.sub(r"\s+", " ", s.get_text(" ", strip=True))[:300])
-        else:
-            log("   body:", r.text[:400].replace("\n", " "))
+mwmbl("Повелитель тайн 6 том краткое содержание")
+mwmbl("Повелитель тайн том 6 Искатель Света")
+mwmbl("Lord of the Mysteries volume 6 Lightseeker summary")
 
-# 2b. Fandom search via Jina
-for name, tgt in [("jina_fandom_search", "https://www.fandom.com/search?query=" + up.quote("Lord of the Mysteries"))]:
-    r = req(name, "GET", "https://r.jina.ai/" + tgt, headers={"User-Agent": UA}, timeout=40)
-    if r is not None:
-        log("   body:", r.text[:700].replace("\n", " | "))
+# 3. litres
+r = get("litres", "https://www.litres.ru/search/", {"q": "Повелитель тайн"})
+if r is not None and r.status_code == 200:
+    s = BeautifulSoup(r.text, "lxml")
+    seen = []
+    for a in s.find_all("a", href=True):
+        t = clean(a.get_text(" ", strip=True), 160)
+        tl = t.lower()
+        if "повелител" in tl and "тайн" in tl and a["href"] not in [x[1] for x in seen]:
+            seen.append((t[:100], a["href"][:110]))
+            if len(seen) >= 15:
+                break
+    for t, h in seen:
+        log("   ", t, "|", h)
 
-# 3. mwmbl
-r = req("mwmbl_s", "GET", "https://api.mwmbl.org/search", params={"s": "Повелитель тайн 6 том краткое содержание"})
-if r is not None:
-    log("   body:", r.text[:500].replace("\n", " "))
-
-# 4. translate query ru->en
-for text in ["повелитель тайн 6 том", "повелитель тайн 6 том краткое содержание", "Повелитель тайн. Том 6"]:
-    r = req("tr_ru_en", "GET", "https://translate.googleapis.com/translate_a/single", params={"client": "gtx", "sl": "ru", "tl": "en", "dt": "t", "q": text})
-    if r is not None and r.status_code == 200:
-        try:
-            log("   ", text, "=>", r.json()[0][0][0])
-        except Exception as e:  # noqa: BLE001
-            log("   err", e, r.text[:120])
-
-# 5. duck.ai handshake
-r = req("duckai_status", "GET", "https://duckduckgo.com/duckchat/v1/status", headers={**H, "x-vqd-accept": "1", "Referer": "https://duckduckgo.com/", "Origin": "https://duckduckgo.com"})
-if r is not None:
-    log("   vqd:", "x-vqd-4" in r.headers, "| ct:", r.headers.get("content-type"), "| body:", r.text[:120])
+# 4. fantlab
+r = get("fantlab", "https://fantlab.ru/searchmain", {"searchstr": "Повелитель тайн"})
+if r is not None and r.status_code == 200:
+    s = BeautifulSoup(r.text, "lxml")
+    n = 0
+    for a in s.find_all("a", href=True):
+        t = clean(a.get_text(" ", strip=True), 140)
+        if "повелител" in t.lower() and "тайн" in t.lower():
+            log("   ", t[:100], "|", a["href"][:110])
+            n += 1
+            if n >= 12:
+                break
