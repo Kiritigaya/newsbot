@@ -1,7 +1,7 @@
 """Ядро ИИ для Telegram-ассистента.
 
 Бэкенды (выбираются по AI_BACKEND, по умолчанию auto):
-  * ollama       — локальная модель (по умолчанию qwen2.5:3b-instruct, если установлена);
+  * ollama       — локальная модель (по умолчанию qwen2.5:7b-instruct, если установлена);
   * gemini       — Google Gemini (нужен GEMINI_API_KEY или GOOGLE_API_KEY);
   * groq         — Groq (нужен GROQ_API_KEY);
   * openrouter   — OpenRouter (нужен OPENROUTER_API_KEY);
@@ -31,7 +31,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 MEMORY_FILE = DATA_DIR / "chat_memory.json"
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_MODEL = os.environ.get("AI_OLLAMA_MODEL", "qwen2.5:3b-instruct")
+OLLAMA_MODEL = os.environ.get("AI_OLLAMA_MODEL", "qwen2.5:7b-instruct")
 OPENCODE_CLI = os.environ.get(
     "OPENCODE_CLI",
     r"C:\Users\ZACK\AppData\Roaming\ai.opencode.desktop\cli\2.3.2-x64\opencode-cli.exe",
@@ -125,7 +125,7 @@ def reset_history(key: str) -> None:
 
 # ---------------- Бэкенд: Ollama ----------------
 _MODEL_CACHE: dict = {"at": 0.0, "model": ""}
-_MODEL_PREFERENCE = ("qwen2.5:3b-instruct", "qwen2.5:7b-instruct", "qwen2.5:1.5b-instruct", "qwen2.5:0.5b")
+_MODEL_PREFERENCE = ("qwen2.5:7b-instruct", "qwen2.5:3b-instruct", "qwen2.5:1.5b-instruct", "qwen2.5:0.5b")
 
 
 async def resolve_ollama_model() -> str:

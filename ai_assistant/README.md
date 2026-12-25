@@ -83,7 +83,7 @@ gh secret set GEMINI_API_KEY -R Kiritigaya/newsbot
 
 После добавления секрета новый запуск workflow подхватит его автоматически (перезапуск: `gh workflow run ai-bot.yml -R Kiritigaya/newsbot`).
 
-Локально (вне GitHub Actions) порядок: Ollama → Gemini → Groq → OpenRouter → Pollinations → OpenCode CLI. Для локального запуска нужна установленная Ollama с моделью (`ollama pull qwen2.5:3b-instruct`).
+Локально (вне GitHub Actions) порядок: Ollama → Gemini → Groq → OpenRouter → Pollinations → OpenCode CLI. Для локального запуска нужна установленная Ollama с моделью (`ollama pull qwen2.5:7b-instruct`; если её нет, бот сам возьмёт из установленных `qwen2.5:3b-instruct`, `qwen2.5:1.5b-instruct` или `qwen2.5:0.5b`).
 
 Переменные окружения: `AI_BACKEND` (`auto` или список бэкендов через запятую), `AI_GEMINI_MODEL`, `AI_GROQ_MODEL`, `AI_OPENROUTER_MODEL`, `AI_OLLAMA_MODEL`, `OLLAMA_URL`, `TAVILY_API_KEY`, `SECRETARY_POLL_INTERVAL`.
 
