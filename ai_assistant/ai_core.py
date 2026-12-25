@@ -55,8 +55,18 @@ MAX_PROMPT_CHARS = 6500   # ограничение на текст запрос�
 CHAT_SYSTEM = (
     "Ты — личный ИИ-ассистент владельца в Telegram. Отвечай дружелюбно, по делу и на языке собеседника "
     "(обычно русский). Пиши простым текстом без Markdown-таблиц; короткие списки допустимы. "
-    "Если не знаешь ответа — честно скажи об этом, не выдумывай. Можешь помогать советами, идеями, "
-    "объяснениями, текстами и планами; у тебя нет доступа к файлам и интернету."
+    "У тебя ЕСТЬ доступ к интернету: к сообщению могут прилагаться результаты веб-поиска, а при наличии "
+    "встроенного поиска ты можешь искать сам. Если результаты поиска релевантны вопросу — опирайся на них, "
+    "пересказывай суть своими словами и не выдумывай факты вне этих материалов и своих знаний. "
+    "Никогда не отвечай, что у тебя нет доступа к интернету или что ты не можешь искать информацию. "
+    "Если информации действительно нет — честно скажи, что не нашёл."
+)
+
+WEB_CONTEXT_PREAMBLE = (
+    "Ниже — результаты поиска в интернете по запросу пользователя. Ты ОБЯЗАН использовать их в ответе: "
+    "перескажи найденное по-русски (если пользователь пишет по-русски), кратко и по делу, своими словами. "
+    "Не выдумывай факты, которых нет в этих материалах и твоих знаниях. Если материалы не относятся к вопросу — "
+    "игнорируй их. Никогда не говори, что у тебя нет доступа к интернету."
 )
 
 DRAFT_SYSTEM = (
@@ -193,13 +203,59 @@ async def _openai_compat(
     return text
 
 
-async def _gemini(messages: list[dict], temperature: float = 0.7, max_tokens: int = 700) -> str:
+async def _gemini(messages: list[dict], temperature: float = 0.7, max_tokens: int = 700, use_web: bool = False) -> str:
+    """Google Gemini (generateContent). При use_web=True подключает встроенный Google Search (grounding)."""
     if not GEMINI_KEY:
         raise RuntimeError("GEMINI_API_KEY не задан")
-    return await _openai_compat(
-        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        GEMINI_KEY, GEMINI_MODEL, messages, temperature, max_tokens,
-    )
+    system_parts: list[str] = []
+    contents: list[dict] = []
+    for m in messages:
+        role = m.get("role")
+        text = str(m.get("content", "") or "")
+        if not text.strip():
+            continue
+        if role == "system":
+            system_parts.append(text)
+            continue
+        grole = "model" if role == "assistant" else "user"
+        if contents and contents[-1]["role"] == grole:
+            contents[-1]["parts"][0]["text"] += "\n\n" + text
+        else:
+            contents.append({"role": grole, "parts": [{"text": text}]})
+    payload: dict = {
+        "contents": contents,
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": max(1024, max_tokens)},
+    }
+    if system_parts:
+        payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+    if use_web:
+        payload["tools"] = [{"google_search": {}}]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
+        r = await client.post(url, headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"}, json=payload)
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+        data = r.json()
+    cands = data.get("candidates") or []
+    if not cands:
+        fb = (data.get("promptFeedback") or {}).get("blockReason") or "нет кандидатов"
+        raise RuntimeError(f"Gemini: пустой ответ ({fb})")
+    cand = cands[0]
+    parts = (cand.get("content") or {}).get("parts") or []
+    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+    if not text:
+        raise RuntimeError("Gemini вернул пустой ответ")
+    if use_web:
+        chunks = ((cand.get("groundingMetadata") or {}).get("groundingChunks")) or []
+        sources: list[str] = []
+        for ch in chunks:
+            web = ch.get("web") or {}
+            uri, title = web.get("uri", ""), web.get("title", "")
+            if uri and uri not in [s for s in sources]:
+                sources.append(uri)
+        if sources:
+            text += "\n\nИсточники:\n" + "\n".join(f"— {u}" for u in sources[:3])
+    return text
 
 
 async def _groq(messages: list[dict], temperature: float = 0.7, max_tokens: int = 700) -> str:
@@ -338,8 +394,9 @@ def _backend_ready(backend: str) -> bool:
     return True
 
 
-async def chat(messages: list[dict], temperature: float = 0.7, max_tokens: int = 700) -> str:
-    """messages: [{'role': 'system'|'user'|'assistant', 'content': str}, ...]"""
+async def chat(messages: list[dict], temperature: float = 0.7, max_tokens: int = 700, use_web: bool = False) -> str:
+    """messages: [{'role': 'system'|'user'|'assistant', 'content': str}, ...]
+    use_web=True — разрешить Gemini встроенный Google Search (остальные бэкенды работают как обычно)."""
     errors = []
     for backend in backend_order():
         if not _backend_ready(backend):
@@ -348,7 +405,7 @@ async def chat(messages: list[dict], temperature: float = 0.7, max_tokens: int =
             if backend == "ollama":
                 return await _ollama(messages, temperature=temperature, max_tokens=max_tokens)
             if backend == "gemini":
-                return await _gemini(messages, temperature=temperature, max_tokens=max_tokens)
+                return await _gemini(messages, temperature=temperature, max_tokens=max_tokens, use_web=use_web)
             if backend == "groq":
                 return await _groq(messages, temperature=temperature, max_tokens=max_tokens)
             if backend == "openrouter":
@@ -391,11 +448,47 @@ def _messages_to_prompt(messages: list[dict]) -> str:
     return "\n".join(lines)
 
 
+async def _web_context(user_text: str) -> str:
+    """Веб-контекст для бэкендов без встроенного поиска (Wikipedia, Fandom, Tavily, ссылки)."""
+    try:
+        import web_tools
+        return await web_tools.build_web_context(user_text)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Веб-поиск недоступен: %s", e)
+        return ""
+
+
 async def answer(key: str, user_text: str) -> str:
-    """Ответ в личном ИИ-чате с учётом истории диалога."""
+    """Ответ в личном ИИ-чате с учётом истории диалога и доступом в интернет."""
     history = get_history(key)
-    messages = [{"role": "system", "content": CHAT_SYSTEM}, *history, {"role": "user", "content": user_text}]
-    reply = await chat(messages, temperature=0.7, max_tokens=700)
+    messages = [{"role": "system", "content": CHAT_SYSTEM}]
+    native_search = "gemini" in backend_order() and bool(GEMINI_KEY)
+
+    if native_search:
+        # Gemini умеет искать в интернете сам (Google Search grounding) — один запрос, без пре-поиска
+        try:
+            reply = await _gemini(messages + history + [{"role": "user", "content": user_text}], temperature=0.7, max_tokens=900, use_web=True)
+            add_exchange(key, user_text, reply)
+            return reply
+        except Exception as e:  # noqa: BLE001
+            log.warning("Gemini (поиск) недоступен: %s — пробую другие бэкенды", str(e)[:160])
+            native_search = False
+
+    search_text = user_text
+    if history:
+        prev_user = next((m.get("content", "") for m in reversed(history) if m.get("role") == "user"), "")
+        followup = len(user_text) < 90 and not re.search(r"https?://", user_text) and (
+            re.match(r"^(?:а|и|ну|ещё|еще|потом|дальше|подробнее|продолжи|перескажи|расскажи|используй|поищи|найди)\b", user_text.strip(), re.I)
+            or re.search(r"(?:том|тома|томе|книг|volume|vol\.?)\s*\d+", user_text, re.I)
+        )
+        if followup and prev_user and prev_user not in search_text:
+            search_text = f"{prev_user} {user_text}"
+    web_ctx = await _web_context(search_text)
+    if web_ctx:
+        messages.append({"role": "system", "content": WEB_CONTEXT_PREAMBLE + "\n\n" + web_ctx})
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_text})
+    reply = await chat(messages, temperature=0.7, max_tokens=800)
     add_exchange(key, user_text, reply)
     return reply
 
